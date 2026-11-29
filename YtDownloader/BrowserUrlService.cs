@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -97,32 +98,72 @@ public static class BrowserUrlService
             var root = AutomationElement.FromHandle(hwnd);
             if (root is null) return null;
 
-            var edits = root.FindAll(
+            // Fast path: walk only the browser's own UI (tabs, toolbar, address bar)
+            // and skip the web page itself, which can hold thousands of elements
+            // and take seconds to scan on a slow PC.
+            var fast = PickAddressBar(CollectEditsOutsidePage(root));
+            if (fast is not null) return fast;
+
+            // Fallback: the old full search, for browsers that expose their UI oddly.
+            var all = root.FindAll(
                 TreeScope.Descendants,
                 new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit));
-
-            // Pass 1: name-matched edit (handles localized address-bar labels).
-            foreach (AutomationElement edit in edits)
-            {
-                var name = (edit.Current.Name ?? "").ToLowerInvariant();
-                if (!NameLooksLikeAddressBar(name)) continue;
-                var value = TryReadValue(edit);
-                if (!string.IsNullOrWhiteSpace(value)) return value;
-            }
-
-            // Pass 2: any edit whose value already looks like a URL.
-            // Catches browsers/locales whose address bar has no recognizable name.
-            foreach (AutomationElement edit in edits)
-            {
-                var value = TryReadValue(edit);
-                if (!string.IsNullOrWhiteSpace(value)
-                    && UrlLikeRegex.IsMatch(value!.Trim()))
-                {
-                    return value;
-                }
-            }
+            return PickAddressBar(all.Cast<AutomationElement>().ToList());
         }
         catch { }
+        return null;
+    }
+
+    private static List<AutomationElement> CollectEditsOutsidePage(AutomationElement root)
+    {
+        const int maxDepth = 25, maxNodes = 3000;
+        var edits = new List<AutomationElement>();
+        var walker = TreeWalker.ControlViewWalker;
+        var queue = new Queue<(AutomationElement El, int Depth)>();
+        queue.Enqueue((root, 0));
+        var visited = 0;
+
+        while (queue.Count > 0 && visited++ < maxNodes)
+        {
+            var (el, depth) = queue.Dequeue();
+            ControlType type;
+            try { type = el.Current.ControlType; } catch { continue; }
+
+            if (depth > 0 && type == ControlType.Document) continue; // the web page
+            if (type == ControlType.Edit) edits.Add(el);
+            if (depth >= maxDepth) continue;
+
+            AutomationElement? child = null;
+            try { child = walker.GetFirstChild(el); } catch { }
+            while (child is not null)
+            {
+                queue.Enqueue((child, depth + 1));
+                try { child = walker.GetNextSibling(child); } catch { break; }
+            }
+        }
+        return edits;
+    }
+
+    private static string? PickAddressBar(IReadOnlyList<AutomationElement> edits)
+    {
+        // Pass 1: name-matched edit (handles localized address-bar labels).
+        foreach (var edit in edits)
+        {
+            string name;
+            try { name = (edit.Current.Name ?? "").ToLowerInvariant(); } catch { continue; }
+            if (!NameLooksLikeAddressBar(name)) continue;
+            var value = TryReadValue(edit);
+            if (!string.IsNullOrWhiteSpace(value)) return value;
+        }
+
+        // Pass 2: any edit whose value already looks like a URL.
+        // Catches browsers/locales whose address bar has no recognizable name.
+        foreach (var edit in edits)
+        {
+            var value = TryReadValue(edit);
+            if (!string.IsNullOrWhiteSpace(value) && UrlLikeRegex.IsMatch(value!.Trim()))
+                return value;
+        }
         return null;
     }
 

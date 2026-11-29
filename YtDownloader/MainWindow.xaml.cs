@@ -20,6 +20,11 @@ public partial class MainWindow : Window
 
     private readonly CancellationTokenSource _shutdown = new();
     private Task _setupTask = Task.CompletedTask;
+
+    // How many downloads run at once; the rest wait in a queue.
+    private static readonly int MaxParallel = Math.Clamp(Environment.ProcessorCount / 2, 2, 4);
+    private readonly SemaphoreSlim _slots = new(MaxParallel, MaxParallel);
+    private const int LogMaxChars = 60_000;
     public ObservableCollection<DownloadJob> Jobs { get; } = new();
 
     private double _savedWidth, _savedHeight, _savedMinWidth, _savedMinHeight;
@@ -72,13 +77,8 @@ public partial class MainWindow : Window
             SetStatus("yt-dlp missing — check log / internet connection.", ok: false);
             return;
         }
-        try
-        {
-            var version = await YtDlpService.GetYtDlpVersionAsync(_shutdown.Token);
-            SetStatus($"yt-dlp v{version} ready.", ok: true);
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception ex) { Log("yt-dlp version check failed: " + ex.Message); }
+        var version = YtDlpService.InstalledYtDlpVersion() ?? "unknown";
+        SetStatus($"yt-dlp {version} ready.", ok: true);
     }
 
     private void TopmostCheck_Changed(object sender, RoutedEventArgs e)
@@ -338,11 +338,12 @@ public partial class MainWindow : Window
             return;
         }
 
-        var quality = ((ComboBoxItem)QualityBox.SelectedItem).Content?.ToString() ?? "480p";
+        var qualityItem = (ComboBoxItem)QualityBox.SelectedItem;
+        var quality = qualityItem.Content?.ToString() ?? "480p";
+        var audioFormat = qualityItem.Tag as string;   // "m4a" / "mp3" for the audio entries
         var browser = ((ComboBoxItem)BrowserBox.SelectedItem).Content?.ToString() ?? "(none)";
-        var audioOnly = AudioOnlyCheck.IsChecked == true;
 
-        var req = new DownloadRequest(url, saveDir, quality, audioOnly, playlist,
+        var req = new DownloadRequest(url, saveDir, quality, audioFormat, playlist,
             browser == "(none)" ? null : browser);
 
         var job = new DownloadJob(url) { Status = "Starting…" };
@@ -362,42 +363,49 @@ public partial class MainWindow : Window
 
     private async Task RunJobAsync(DownloadJob job, DownloadRequest req)
     {
-        var linked = CancellationTokenSource.CreateLinkedTokenSource(
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(
             _shutdown.Token, job.Cts.Token);
         var token = linked.Token;
-        Task preflight = Task.CompletedTask;
+        var haveSlot = false;
 
         try
         {
             // Jobs queued in the first seconds after launch must not run before
-            // yt-dlp / ffmpeg exist, or merging and MP3 conversion fail.
+            // yt-dlp / ffmpeg exist, or merging and audio conversion fail.
             if (!_setupTask.IsCompleted)
             {
                 job.Status = "Waiting for yt-dlp / ffmpeg setup…";
                 await _setupTask.WaitAsync(token);
-                job.Status = "Starting…";
             }
 
-            // Fetch the real title alongside the download. Skipped for playlists
-            // and channels: it would enumerate every video just to get a name.
-            if (!req.Playlist)
-            {
-                preflight = Task.Run(async () =>
-                {
-                    var t = await YtDlpService.FetchTitleAsync(req.Url, req.Browser, token);
-                    if (!string.IsNullOrWhiteSpace(t))
-                        Dispatcher.Invoke(() => job.Title = t);
-                });
-            }
+            if (_slots.CurrentCount == 0)
+                job.Status = $"Queued — {MaxParallel} downloads already running…";
+            await _slots.WaitAsync(token);
+            haveSlot = true;
+            job.Status = "Starting…";
 
             var exit = await YtDlpService.DownloadAsync(
                 req,
-                p => Dispatcher.Invoke(() =>
+                info => Dispatcher.BeginInvoke(() =>
+                {
+                    // Real, unsanitized title straight from yt-dlp. For playlists the
+                    // row shows the playlist name; the [i/N] counter shows the position.
+                    if (req.Playlist && info.PlaylistTitle is not null) job.Title = info.PlaylistTitle;
+                    else if (!req.Playlist) job.Title = info.Title;
+                }),
+                p => Dispatcher.BeginInvoke(() =>
                 {
                     job.Percent = p.Percent;
                     var item = p.Item is not null ? $"[{p.Item}/{p.Total}] " : "";
-                    var eta = p.Eta is null ? "" : $" · ETA {p.Eta}";
-                    job.Status = $"{item}{p.Percent:0.0}% · {p.Speed}{eta}";
+                    if (p.Percent >= 100)
+                    {
+                        job.Status = $"{item}Processing…";
+                    }
+                    else
+                    {
+                        var eta = p.Eta is null ? "" : $" · ETA {p.Eta}";
+                        job.Status = $"{item}{p.Percent:0.0}% · {p.Speed}{eta}";
+                    }
                     UpdateMiniStatus();
                 }),
                 Log,
@@ -432,8 +440,7 @@ public partial class MainWindow : Window
         }
         finally
         {
-            try { await preflight; } catch { }
-            linked.Dispose();
+            if (haveSlot) _slots.Release();
         }
     }
 
@@ -510,8 +517,14 @@ public partial class MainWindow : Window
     }
 
     private void Log(string line) =>
-        Dispatcher.Invoke(() =>
+        Dispatcher.BeginInvoke(() =>
         {
+            if (LogBox.Text.Length > LogMaxChars)
+            {
+                var keep = LogBox.Text[^(LogMaxChars / 2)..];
+                var nl = keep.IndexOf('\n');
+                LogBox.Text = nl >= 0 ? keep[(nl + 1)..] : keep;
+            }
             LogBox.AppendText(line + Environment.NewLine);
             LogBox.ScrollToEnd();
         });

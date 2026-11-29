@@ -78,10 +78,10 @@
                             <ComboBoxItem Content="720p"/>
                             <ComboBoxItem Content="480p"/>
                             <ComboBoxItem Content="360p"/>
+                            <ComboBoxItem Content="Audio only – M4A (fast)" Tag="m4a"/>
+                            <ComboBoxItem Content="Audio only – MP3" Tag="mp3"/>
                         </ComboBox>
                     </StackPanel>
-                    <CheckBox Grid.Column="1" x:Name="AudioOnlyCheck" Content="Audio only (MP3)"
-                              VerticalAlignment="Bottom" Margin="16,0,0,6"/>
                 </Grid>
 
                 <TextBlock Grid.Row="5" Text="Sign-in source (for restricted videos)"

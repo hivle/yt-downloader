@@ -6,7 +6,6 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
-using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -17,9 +16,15 @@ public record DownloadRequest(
     string Url,
     string OutputDir,
     string Quality,
-    bool AudioOnly,
+    string? AudioFormat,   // null = video; "mp3" or "m4a" = audio only
     bool Playlist,
     string? Browser);
+
+public record MediaInfo(
+    int? Index,
+    int? Count,
+    string? PlaylistTitle,
+    string Title);
 
 public record ProgressInfo(
     double Percent,
@@ -34,94 +39,148 @@ public static class YtDlpService
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "YtDownloader");
 
-    public static string YtDlpPath => Path.Combine(AppDir, "yt-dlp.exe");
+    private static string YtDlpDir => Path.Combine(AppDir, "yt-dlp");
+    private static string YtDlpVersionFile => Path.Combine(YtDlpDir, "VERSION.txt");
+    private static string UpdateStampFile => Path.Combine(AppDir, "last-update-check.txt");
+    private static string LegacyYtDlpExe => Path.Combine(AppDir, "yt-dlp.exe");
+
+    // Unpacked ("onedir") build of yt-dlp. The single-file yt-dlp.exe re-extracts
+    // its whole Python runtime to %TEMP% on every run, which is slow on weak PCs.
+    public static string YtDlpPath => Path.Combine(YtDlpDir, "yt-dlp.exe");
     public static string LocalFfmpegPath => Path.Combine(AppDir, "ffmpeg.exe");
 
-    private const string LatestReleaseApi =
-        "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
+    private const string LatestZipUrl =
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_win.zip";
+
+    public static string? InstalledYtDlpVersion()
+    {
+        try { return File.Exists(YtDlpVersionFile) ? File.ReadAllText(YtDlpVersionFile).Trim() : null; }
+        catch { return null; }
+    }
 
     public static async Task EnsureYtDlpAsync(Action<string> log, CancellationToken ct)
     {
         Directory.CreateDirectory(AppDir);
+        var current = File.Exists(YtDlpPath) ? InstalledYtDlpVersion() ?? "unknown" : null;
 
-        string? current = File.Exists(YtDlpPath)
-            ? await GetYtDlpVersionAsync(ct)
-            : null;
+        // Once a day is plenty, and keeps every other launch fast and offline-friendly.
+        if (current is not null && CheckedRecently())
+        {
+            log($"yt-dlp {current} (already checked for updates today).");
+            return;
+        }
 
         string? latest = null;
         try { latest = await GetLatestTagAsync(ct); }
+        catch (OperationCanceledException) { throw; }
         catch (Exception ex) { log("Update check failed: " + ex.Message); }
 
         if (current is null)
         {
             log("Downloading yt-dlp…");
-            await DownloadYtDlpAsync(latest, log, ct);
+            await InstallYtDlpAsync(latest, log, ct);
         }
         else if (latest is not null && !string.Equals(current, latest, StringComparison.OrdinalIgnoreCase))
         {
             log($"Updating yt-dlp {current} → {latest}…");
-            try { await DownloadYtDlpAsync(latest, log, ct); }
+            try { await InstallYtDlpAsync(latest, log, ct); }
             catch (OperationCanceledException) { throw; }
-            catch (Exception ex)
-            {
-                // e.g. yt-dlp.exe is in use by another window's download.
-                log($"yt-dlp update failed ({ex.Message}); keeping v{current}.");
-                try { File.Delete(YtDlpPath + ".tmp"); } catch { }
-            }
+            catch (Exception ex) { log($"yt-dlp update failed ({ex.Message}); keeping {current}."); }
         }
         else
         {
-            log($"yt-dlp v{current} is up to date.");
+            log($"yt-dlp {current} is up to date.");
         }
+
+        if (latest is not null) MarkChecked();
+        // Remove the single-file build that earlier versions of this app used.
+        try { if (File.Exists(LegacyYtDlpExe)) File.Delete(LegacyYtDlpExe); } catch { }
     }
 
+    private static bool CheckedRecently()
+    {
+        try
+        {
+            return File.Exists(UpdateStampFile)
+                && DateTime.UtcNow - File.GetLastWriteTimeUtc(UpdateStampFile) < TimeSpan.FromHours(24);
+        }
+        catch { return false; }
+    }
+
+    private static void MarkChecked()
+    {
+        try { File.WriteAllText(UpdateStampFile, DateTime.UtcNow.ToString("o")); } catch { }
+    }
+
+    private static HttpClient NewHttp(TimeSpan timeout, bool followRedirects = true)
+    {
+        var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = followRedirects })
+        {
+            Timeout = timeout,
+        };
+        http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("YtDownloader", "1.0"));
+        return http;
+    }
+
+    // Read the version from GitHub's "latest release" redirect: one tiny request,
+    // and not subject to the API's 60-requests-per-hour anonymous limit.
     private static async Task<string> GetLatestTagAsync(CancellationToken ct)
     {
-        using var http = new HttpClient();
-        http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("YtDownloader", "1.0"));
-        http.Timeout = TimeSpan.FromSeconds(15);
-        var json = await http.GetStringAsync(LatestReleaseApi, ct);
-        using var doc = JsonDocument.Parse(json);
-        return doc.RootElement.GetProperty("tag_name").GetString()
-               ?? throw new InvalidOperationException("no tag_name in release JSON");
+        using var http = NewHttp(TimeSpan.FromSeconds(15), followRedirects: false);
+        using var req = new HttpRequestMessage(HttpMethod.Head, LatestZipUrl);
+        using var resp = await http.SendAsync(req, ct);
+        var location = resp.Headers.Location?.ToString() ?? "";
+        var m = Regex.Match(location, @"/releases/download/([^/]+)/");
+        if (!m.Success)
+            throw new InvalidOperationException($"unexpected response from GitHub (HTTP {(int)resp.StatusCode})");
+        return m.Groups[1].Value;
     }
 
-    private static async Task DownloadYtDlpAsync(string? tag, Action<string> log, CancellationToken ct)
+    private static async Task InstallYtDlpAsync(string? tag, Action<string> log, CancellationToken ct)
     {
         var url = tag is null
-            ? "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
-            : $"https://github.com/yt-dlp/yt-dlp/releases/download/{tag}/yt-dlp.exe";
-
-        using var http = new HttpClient();
-        http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("YtDownloader", "1.0"));
-        http.Timeout = TimeSpan.FromMinutes(3);
-
-        var tmp = YtDlpPath + ".tmp";
-        using (var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct))
+            ? LatestZipUrl
+            : $"https://github.com/yt-dlp/yt-dlp/releases/download/{tag}/yt-dlp_win.zip";
+        var zipPath = Path.Combine(AppDir, "yt-dlp-download.zip");
+        var stagingDir = YtDlpDir + ".new";
+        var oldDir = YtDlpDir + ".old";
+        try
         {
-            resp.EnsureSuccessStatusCode();
-            await using var src = await resp.Content.ReadAsStreamAsync(ct);
-            await using var dst = File.Create(tmp);
-            await src.CopyToAsync(dst, ct);
+            using (var http = NewHttp(TimeSpan.FromMinutes(5)))
+            using (var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct))
+            {
+                resp.EnsureSuccessStatusCode();
+                await using var src = await resp.Content.ReadAsStreamAsync(ct);
+                await using var dst = File.Create(zipPath);
+                await src.CopyToAsync(dst, ct);
+            }
+
+            if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, recursive: true);
+            ZipFile.ExtractToDirectory(zipPath, stagingDir);
+            if (!File.Exists(Path.Combine(stagingDir, "yt-dlp.exe")))
+                throw new InvalidOperationException("yt-dlp.exe missing from the release zip");
+            File.WriteAllText(Path.Combine(stagingDir, "VERSION.txt"), tag ?? "unknown");
+
+            // Swap folders by renaming. Renaming fails cleanly (instead of half-deleting)
+            // if another window is running the old copy, so the caller keeps it.
+            if (Directory.Exists(oldDir)) Directory.Delete(oldDir, recursive: true);
+            if (Directory.Exists(YtDlpDir)) Directory.Move(YtDlpDir, oldDir);
+            try { Directory.Move(stagingDir, YtDlpDir); }
+            catch
+            {
+                // Put the previous working copy back rather than losing it.
+                if (Directory.Exists(oldDir) && !Directory.Exists(YtDlpDir))
+                    Directory.Move(oldDir, YtDlpDir);
+                throw;
+            }
+            log($"yt-dlp {tag ?? "(latest)"} installed.");
         }
-        if (File.Exists(YtDlpPath)) File.Delete(YtDlpPath);
-        File.Move(tmp, YtDlpPath);
-        log("yt-dlp installed.");
-    }
-
-    public static async Task<string> GetYtDlpVersionAsync(CancellationToken ct)
-    {
-        if (!File.Exists(YtDlpPath)) return "unknown";
-        var psi = new ProcessStartInfo(YtDlpPath, "--version")
+        finally
         {
-            RedirectStandardOutput = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
-        using var p = Process.Start(psi)!;
-        var output = await p.StandardOutput.ReadToEndAsync(ct);
-        await p.WaitForExitAsync(ct);
-        return output.Trim();
+            try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch { }
+            try { if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, recursive: true); } catch { }
+            try { if (Directory.Exists(oldDir)) Directory.Delete(oldDir, recursive: true); } catch { }
+        }
     }
 
     public static async Task EnsureFfmpegAsync(Action<string> log, CancellationToken ct)
@@ -200,59 +259,6 @@ public static class YtDlpService
         }
     }
 
-    public static async Task<string?> FetchTitleAsync(string url, string? browser, CancellationToken ct)
-    {
-        if (!File.Exists(YtDlpPath)) return null;
-
-        var args = new List<string>
-        {
-            "--no-warnings", "--no-playlist", "--skip-download",
-            "--print", "%(title)s",
-        };
-        if (!string.IsNullOrEmpty(browser))
-            args.AddRange(new[] { "--cookies-from-browser", browser });
-        args.Add(url);
-
-        var psi = new ProcessStartInfo
-        {
-            FileName = YtDlpPath,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-            StandardOutputEncoding = System.Text.Encoding.UTF8,
-            StandardErrorEncoding = System.Text.Encoding.UTF8,
-        };
-        psi.Environment["PYTHONIOENCODING"] = "utf-8";
-        psi.Environment["PYTHONUTF8"] = "1";
-        foreach (var a in args) psi.ArgumentList.Add(a);
-
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(60));
-
-        Process? proc = null;
-        try
-        {
-            proc = Process.Start(psi);
-            if (proc is null) return null;
-            // Read both pipes: an undrained stderr can fill up and hang yt-dlp.
-            var outTask = proc.StandardOutput.ReadToEndAsync(timeout.Token);
-            var errTask = proc.StandardError.ReadToEndAsync(timeout.Token);
-            await proc.WaitForExitAsync(timeout.Token);
-            var output = await outTask;
-            await errTask;
-            if (proc.ExitCode != 0) return null;
-            var line = output.Split('\n').FirstOrDefault(l => !string.IsNullOrWhiteSpace(l));
-            return line?.Trim();
-        }
-        catch { return null; }
-        finally
-        {
-            try { if (proc is not null && !proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
-            proc?.Dispose();
-        }
-    }
-
     public static bool TryFindFfmpeg(out string path)
     {
         var beside = Path.Combine(AppContext.BaseDirectory, "ffmpeg.exe");
@@ -272,9 +278,10 @@ public static class YtDlpService
         return false;
     }
 
-    private static string FormatSelector(string quality, bool audioOnly)
+    private static string FormatSelector(string quality, string? audioFormat)
     {
-        if (audioOnly) return "bestaudio/best";
+        if (audioFormat == "m4a") return "bestaudio[ext=m4a]/bestaudio/best";
+        if (audioFormat is not null) return "bestaudio/best";
         if (quality == "Best") return "bestvideo*+bestaudio/best";
         var h = quality.TrimEnd('p');
         return $"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best";
@@ -284,12 +291,16 @@ public static class YtDlpService
         @"\[download\]\s+([\d.]+)%\s+of\s+~?\s*([\d.]+\w+)\s+at\s+(\S+)(?:\s+ETA\s+(\S+))?",
         RegexOptions.Compiled);
 
-    private static readonly Regex PlaylistItemRegex = new(
-        @"\[download\]\s+Downloading\s+(?:item|video)\s+(\d+)\s+of\s+(\d+)",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    // Final line of each file: "[download] 100% of 12.3MiB in 00:00:04 at 3MiB/s".
+    private static readonly Regex FinishedRegex = new(
+        @"^\[download\]\s+100(?:\.0)?%\s+of\b",
+        RegexOptions.Compiled);
+
+    private const string InfoPrefix = "YTDL_INFO::";
 
     public static async Task<int> DownloadAsync(
         DownloadRequest req,
+        Action<MediaInfo> onInfo,
         Action<ProgressInfo> onProgress,
         Action<string> onLog,
         CancellationToken ct)
@@ -304,20 +315,33 @@ public static class YtDlpService
             "--no-warnings",
             "--no-restrict-filenames",
             "--windows-filenames",
-            "-f", FormatSelector(req.Quality, req.AudioOnly),
+            // Emit the real (unsanitized) title and playlist position before each
+            // file. --print implies --quiet, so --progress keeps the progress lines.
+            "--print", "before_dl:" + InfoPrefix + "%(playlist_index|)s::%(n_entries|)s::%(playlist_title|)s::%(title)s",
+            "--progress",
+            // At most two progress updates per second: less UI work on slow PCs.
+            "--progress-delta", "0.5",
+            "-f", FormatSelector(req.Quality, req.AudioFormat),
             "-o", outputTemplate,
         };
 
         if (!req.Playlist) args.Add("--no-playlist");
         else args.Add("--yes-playlist");
 
-        if (req.AudioOnly)
+        if (req.AudioFormat == "m4a")
+        {
+            // Usually already AAC/M4A, so this is a copy, not a CPU-heavy re-encode.
+            args.AddRange(new[] { "-x", "--audio-format", "m4a" });
+        }
+        else if (req.AudioFormat is not null)
         {
             args.AddRange(new[] { "-x", "--audio-format", "mp3", "--audio-quality", "192K" });
         }
         else
         {
-            args.AddRange(new[] { "--merge-output-format", "mp4" });
+            // Highest allowed resolution first; at equal resolution prefer H.264/AAC,
+            // which old or low-power PCs can play back smoothly (VP9/AV1 often can't).
+            args.AddRange(new[] { "-S", "res,vcodec:h264,acodec:aac", "--merge-output-format", "mp4" });
         }
 
         if (!string.IsNullOrEmpty(req.Browser))
@@ -357,15 +381,24 @@ public static class YtDlpService
         proc.OutputDataReceived += (_, e) =>
         {
             if (e.Data is null) return;
+            var line = e.Data;
 
-            var pl = PlaylistItemRegex.Match(e.Data);
-            if (pl.Success)
+            if (line.StartsWith(InfoPrefix, StringComparison.Ordinal))
             {
-                curItem = int.Parse(pl.Groups[1].Value);
-                totalItems = int.Parse(pl.Groups[2].Value);
+                var parts = line[InfoPrefix.Length..].Split("::", 4);
+                if (parts.Length == 4)
+                {
+                    curItem = int.TryParse(parts[0], out var i) ? i : null;
+                    totalItems = int.TryParse(parts[1], out var n) ? n : null;
+                    onInfo(new MediaInfo(
+                        curItem, totalItems,
+                        string.IsNullOrWhiteSpace(parts[2]) ? null : parts[2].Trim(),
+                        parts[3].Trim()));
+                }
+                return;
             }
 
-            var m = ProgressRegex.Match(e.Data);
+            var m = ProgressRegex.Match(line);
             if (m.Success && double.TryParse(m.Groups[1].Value,
                 System.Globalization.NumberStyles.Float,
                 System.Globalization.CultureInfo.InvariantCulture,
@@ -380,7 +413,10 @@ public static class YtDlpService
                 return; // Per-download progress lives in the per-job UI, not the global log.
             }
 
-            onLog(e.Data);
+            if (FinishedRegex.IsMatch(line))
+                onProgress(new ProgressInfo(100, "", null, curItem, totalItems));
+
+            onLog(line);
         };
         proc.ErrorDataReceived += (_, e) => { if (e.Data is not null) onLog(e.Data); };
 
