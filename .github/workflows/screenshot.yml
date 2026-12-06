@@ -1,7 +1,7 @@
 name: Capture README screenshot
 
 # Launches the latest released exe on a Windows runner and saves a picture of
-# its window as a build artifact. Run by hand when the UI changes.
+# its window as a build artifact. Run by hand (or touch this file) when the UI changes.
 on:
   workflow_dispatch:
   push:
