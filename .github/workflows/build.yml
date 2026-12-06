@@ -5,6 +5,11 @@ on:
     branches:
       - main
       - claude/youtube-video-downloader-DLaUD
+    # Doc-only changes don't need a new exe or release.
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.github/workflows/screenshot.yml'
   workflow_dispatch:
 
 permissions:

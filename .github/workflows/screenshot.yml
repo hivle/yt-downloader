@@ -1,0 +1,69 @@
+name: Capture README screenshot
+
+# Launches the latest released exe on a Windows runner and saves a picture of
+# its window as a build artifact. Run by hand when the UI changes.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/screenshot.yml
+
+permissions:
+  contents: read
+
+jobs:
+  screenshot:
+    runs-on: windows-latest
+    steps:
+      - name: Download latest release exe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download --repo ${{ github.repository }} --pattern YtDownloader.exe --dir app
+
+      - name: Launch app and capture its window
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Win {
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+            [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT r, int size);
+          }
+          "@
+          [Win]::SetProcessDPIAware() | Out-Null
+
+          $p = Start-Process -FilePath app\YtDownloader.exe -PassThru
+          # Give it time to open and finish its first-run yt-dlp / ffmpeg setup.
+          Start-Sleep -Seconds 75
+          $p.Refresh()
+          if ($p.HasExited) { throw "App exited early with code $($p.ExitCode)" }
+          $h = $p.MainWindowHandle
+          if ($h -eq [IntPtr]::Zero) { throw "App has no main window" }
+          [Win]::SetForegroundWindow($h) | Out-Null
+          Start-Sleep -Seconds 2
+
+          $r = New-Object Win+RECT
+          # Visible frame bounds (without the invisible resize border) when available.
+          if ([Win]::DwmGetWindowAttribute($h, 9, [ref]$r, 16) -ne 0 -or ($r.R - $r.L) -le 0) {
+            [Win]::GetWindowRect($h, [ref]$r) | Out-Null
+          }
+          $w = $r.R - $r.L; $ht = $r.B - $r.T
+          Write-Host "Window rect: $($r.L),$($r.T) ${w}x${ht}"
+
+          New-Item -ItemType Directory -Force out | Out-Null
+          $bmp = New-Object System.Drawing.Bitmap $w, $ht
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
+          $bmp.Save("out\screenshot.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          $g.Dispose(); $bmp.Dispose()
+          Stop-Process -Id $p.Id -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screenshot
+          path: out/screenshot.png
