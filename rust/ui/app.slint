@@ -113,7 +113,7 @@ component IconBtn inherits Rectangle {
     in property <bool> flat;           // no background until hovered (header)
     in property <bool> active;         // switched on (pin)
     in property <bool> shown: true;
-    in property <length> size: 32px;
+    in property <length> size: 34px;
     out property <bool> hovered: ta.has-hover;
     callback clicked;
 
@@ -491,14 +491,14 @@ export component AppWindow inherits Window {
                     spacing: 8px;
                     url-input := LineEdit {
                         horizontal-stretch: 1;
-                        height: 38px;
+                        height: 34px;
                         placeholder-text: "Paste a video link";
                         text <=> root.url;
                         accepted => { root.download(); }
                     }
                     paste := IconBtn {
                         icon: Icons.paste;
-                        size: 38px;
+                        size: 34px;
                         clicked => {
                             url-input.focus();
                             url-input.select-all();
@@ -507,7 +507,7 @@ export component AppWindow inherits Window {
                     }
                     gear := IconBtn {
                         icon: Icons.sliders;
-                        size: 38px;
+                        size: 34px;
                         active: root.show-settings;
                         clicked => { root.show-settings = !root.show-settings; }
                     }
@@ -528,14 +528,14 @@ export component AppWindow inherits Window {
                                     Caption { text: root.audio-mode ? "Audio" : "Quality"; width: 62px; vertical-alignment: center; }
                                     ComboBox {
                                         horizontal-stretch: 1;
-                                        height: 32px;
+                                        height: 34px;
                                         model: root.qualities;
                                         current-index <=> root.quality-index;
                                         selected => { root.settings-changed(); }
                                     }
                                     audio-btn := IconBtn {
                                         icon: Icons.note;
-                                        size: 32px;
+                                        size: 34px;
                                         active: root.audio-mode;
                                         clicked => {
                                             root.audio-mode = !root.audio-mode;
@@ -544,7 +544,7 @@ export component AppWindow inherits Window {
                                     }
                                     more-btn := IconBtn {
                                         icon: Icons.more;
-                                        size: 32px;
+                                        size: 34px;
                                         active: root.show-all-qualities;
                                         shown: !root.audio-mode;
                                         clicked => {
@@ -563,7 +563,7 @@ export component AppWindow inherits Window {
                                     Caption { text: "Sign in"; width: 62px; vertical-alignment: center; }
                                     ComboBox {
                                         horizontal-stretch: 1;
-                                        height: 32px;
+                                        height: 34px;
                                         model: root.browsers;
                                         current-index <=> root.browser-index;
                                         selected => { root.settings-changed(); }
@@ -574,7 +574,7 @@ export component AppWindow inherits Window {
                                     Caption { text: "Save to"; width: 62px; vertical-alignment: center; }
                                     Rectangle {
                                         horizontal-stretch: 1;
-                                        height: 32px;
+                                        height: 34px;
                                         border-radius: 4px;
                                         background: Theme.card;
                                         border-width: 1px;
@@ -591,12 +591,12 @@ export component AppWindow inherits Window {
                                     }
                                     change := IconBtn {
                                         icon: Icons.folder;
-                                        size: 32px;
+                                        size: 34px;
                                         clicked => { root.browse(); }
                                     }
                                     open := IconBtn {
                                         icon: Icons.open;
-                                        size: 32px;
+                                        size: 34px;
                                         clicked => { root.open-folder(); }
                                     }
                                 }
@@ -649,7 +649,7 @@ export component AppWindow inherits Window {
                 sweep := IconBtn {
                     icon: Icons.sweep;
                     flat: true;
-                    size: 30px;
+                    size: 34px;
                     shown: root.jobs.length > 0;
                     clicked => { root.clear-finished(); }
                 }
