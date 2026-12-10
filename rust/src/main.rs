@@ -2,6 +2,8 @@
 
 mod browser;
 mod tools;
+#[cfg(windows)]
+mod tray;
 mod updates;
 
 use std::cell::RefCell;
@@ -1028,14 +1030,54 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     });
+    // On Windows the minimize button hides the app to the system tray; the tray
+    // icon brings it back. Elsewhere (or if the tray icon couldn't be made) it
+    // minimizes normally.
+    #[cfg(windows)]
+    let tray = tray::Tray::new();
+    #[cfg(windows)]
+    let has_tray = tray.is_some();
+    #[cfg(not(windows))]
+    let has_tray = false;
+    ui.set_tray_available(has_tray);
+
     ui.on_minimize({
         let weak = ui.as_weak();
         move || {
-            if let Some(ui) = weak.upgrade() {
+            let Some(ui) = weak.upgrade() else { return };
+            if has_tray {
+                ui.window().with_winit_window(|w| w.set_visible(false));
+            } else {
                 ui.window().set_minimized(true);
             }
         }
     });
+
+    #[cfg(windows)]
+    let _tray_timer = {
+        let timer = slint::Timer::default();
+        if let Some(tray) = tray {
+            let weak = ui.as_weak();
+            timer.start(slint::TimerMode::Repeated, Duration::from_millis(150), move || {
+                match tray.poll() {
+                    Some(tray::Action::Show) => {
+                        if let Some(ui) = weak.upgrade() {
+                            ui.window().with_winit_window(|w| {
+                                w.set_visible(true);
+                                w.set_minimized(false);
+                                w.focus_window();
+                            });
+                        }
+                    }
+                    Some(tray::Action::Quit) => {
+                        let _ = slint::quit_event_loop();
+                    }
+                    None => {}
+                }
+            });
+        }
+        timer
+    };
     ui.on_toggle_maximize({
         let weak = ui.as_weak();
         move || {

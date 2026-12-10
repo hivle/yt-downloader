@@ -35,3 +35,4 @@ panic = "abort"
 
 [target.'cfg(windows)'.dependencies]
 uiautomation = "0.24"
+tray-icon = { version = "0.21", default-features = false }

@@ -39,6 +39,8 @@ global Icons {
     out property <string> expand: "M 14 10 L 20 4 M 15 4 L 20 4 L 20 9 M 10 14 L 4 20 M 4 15 L 4 20 L 9 20";
     out property <string> sweep: "M 4 6.5 L 20 6.5 M 4 12 L 12.5 12 M 4 17.5 L 10 17.5 M 15 14.5 L 20.5 20 M 20.5 14.5 L 15 20";
     out property <string> download: "M 12 4 L 12 15 M 7 10.5 L 12 15.5 L 17 10.5 M 5 20 L 19 20";
+    out property <string> minimize: "M 6.5 12 L 17.5 12";
+    out property <string> maximize: "M 6.5 6.5 L 17.5 6.5 L 17.5 17.5 L 6.5 17.5 Z";
     out property <string> sliders: "M 4 7 L 10 7 M 14 7 L 20 7 M 10 5 L 14 5 L 14 9 L 10 9 Z M 4 17 L 8 17 M 12 17 L 20 17 M 8 15 L 12 15 L 12 19 L 8 19 Z";
     out property <string> browser: "M 3.5 5 L 20.5 5 L 20.5 19 L 3.5 19 Z M 3.5 9 L 20.5 9 M 6 7 L 6.5 7 M 8.5 7 L 9 7";
 }
@@ -126,39 +128,6 @@ component IconBtn inherits Rectangle {
     }
     ta := TouchArea {
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-}
-
-// Minimize / maximize / close, drawn by the app so they sit inside its own header.
-component WinBtn inherits Rectangle {
-    in property <int> kind;   // 0 = minimize, 1 = maximize, 2 = close
-    callback clicked;
-    property <brush> ink: (root.kind == 2 && ta.has-hover) ? white : Theme.text;
-
-    width: 36px;
-    background: ta.has-hover ? (root.kind == 2 ? #e5484d : Theme.soft-hover) : transparent;
-    animate background { duration: 100ms; }
-
-    if root.kind == 0: Rectangle {
-        width: 9px;
-        height: 1px;
-        background: root.ink;
-    }
-    if root.kind == 1: Rectangle {
-        width: 8px;
-        height: 8px;
-        border-width: 1px;
-        border-color: root.ink;
-    }
-    if root.kind == 2: Path {
-        width: 8px;
-        height: 8px;
-        commands: "M 0 0 L 10 10 M 10 0 L 0 10";
-        stroke: root.ink;
-        stroke-width: 1.1px;
-    }
-    ta := TouchArea {
         clicked => { root.clicked(); }
     }
 }
@@ -304,6 +273,7 @@ export component AppWindow inherits Window {
     callback update-done-changed(bool);
     changed update-done => { root.update-done-changed(root.update-done); }
 
+    in property <bool> tray-available;   // Windows: minimize hides to the tray
     in property <bool> custom-frame: true;
     in property <bool> mac-titlebar;
     callback start-drag();
@@ -331,6 +301,9 @@ export component AppWindow inherits Window {
     // What the two header icons do, shown in the status bar while hovered.
     property <string> header-hint: pin.hovered ? "Keep this window above other windows"
         : mini-btn.hovered ? (root.mini ? "Back to the full window" : "Mini mode: a small strip that stays on top")
+        : win-min.hovered ? (root.tray-available ? "Hide to the system tray (click the tray icon to bring it back)" : "Minimize")
+        : win-max.hovered ? "Maximize"
+        : win-close.hovered ? "Close"
         : "";
 
     VerticalLayout {
@@ -350,8 +323,8 @@ export component AppWindow inherits Window {
             }
             HorizontalLayout {
                 padding-left: root.mac-titlebar ? 80px : 14px;
-                padding-right: root.custom-frame ? 0px : 10px;
-                spacing: 4px;
+                padding-right: 8px;
+                spacing: 2px;
                 VerticalLayout {
                     alignment: center;
                     padding-right: 5px;
@@ -384,7 +357,6 @@ export component AppWindow inherits Window {
                 }
                 VerticalLayout {
                     alignment: center;
-                    padding-right: 6px;
                     mini-btn := IconBtn {
                         icon: root.mini ? Icons.expand : Icons.shrink;
                         flat: true;
@@ -392,9 +364,38 @@ export component AppWindow inherits Window {
                         clicked => { root.toggle-mini(); }
                     }
                 }
-                if root.custom-frame: WinBtn { kind: 0; clicked => { root.minimize(); } }
-                if root.custom-frame: WinBtn { kind: 1; clicked => { root.toggle-maximize(); } }
-                if root.custom-frame: WinBtn { kind: 2; clicked => { root.close-window(); } }
+                // Window buttons, in the same style as every other icon.
+                VerticalLayout {
+                    alignment: center;
+                    win-min := IconBtn {
+                        icon: Icons.minimize;
+                        flat: true;
+                        size: 26px;
+                        shown: root.custom-frame;
+                        clicked => { root.minimize(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    win-max := IconBtn {
+                        icon: Icons.maximize;
+                        flat: true;
+                        size: 26px;
+                        shown: root.custom-frame && !root.mini;
+                        clicked => { root.toggle-maximize(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    win-close := IconBtn {
+                        icon: Icons.cross;
+                        flat: true;
+                        danger: true;
+                        size: 26px;
+                        shown: root.custom-frame;
+                        clicked => { root.close-window(); }
+                    }
+                }
             }
         }
 
