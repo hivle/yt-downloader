@@ -471,6 +471,7 @@ export component AppWindow inherits Window {
     callback browse();
     callback open-folder();
     callback job-action(int);
+    callback uninstall();
     callback job-play(int);
     callback job-show(int);
     callback sign-in-needed(int);
@@ -763,6 +764,15 @@ export component AppWindow inherits Window {
                                     spacing: 10px;
                                     Caption { text: "Version"; width: 62px; }
                                     Caption { text: root.version-text; horizontal-stretch: 1; overflow: elide; }
+                                    Text {
+                                        text: "Uninstall";
+                                        color: un.has-hover ? Theme.err : Theme.muted;
+                                        font-size: 11px;
+                                        un := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.uninstall(); }
+                                        }
+                                    }
                                 }
                             }
                         }

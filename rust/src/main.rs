@@ -6,6 +6,7 @@ mod linux;
 mod tools;
 #[cfg(any(windows, target_os = "macos"))]
 mod tray;
+mod uninstall;
 mod updates;
 
 use std::cell::RefCell;
@@ -714,6 +715,8 @@ enum Pending {
     Remove(i32),
     /// A Premium download that was stopped; the answer decides what happens instead.
     PremiumUnavailable { id: i32, req: Request, block: PremiumBlock },
+    /// Removing the app and everything it installed.
+    Uninstall,
     /// A download that failed because the site wants a login; answering yes retries it.
     SignIn { id: i32, req: Request },
 }
@@ -1630,6 +1633,14 @@ fn main() -> Result<(), slint::PlatformError> {
                     req.browser = None;
                     start_job(req);
                 }
+                Some(Pending::Uninstall) if choice == 1 => {
+                    shared.cancelled.lock().unwrap().extend(shared.running.lock().unwrap().keys());
+                    for pid in shared.running.lock().unwrap().values() {
+                        kill_tree(*pid);
+                    }
+                    uninstall::run();
+                    let _ = slint::quit_event_loop();
+                }
                 Some(Pending::Remove(id)) if choice == 1 => {
                     let files = shared.files.lock().unwrap().remove(&id).unwrap_or_default();
                     let also_delete = ui.get_dialog_checked();
@@ -1715,6 +1726,25 @@ fn main() -> Result<(), slint::PlatformError> {
                 save_history(&ui, &shared);
             }
             refresh_summary(&ui);
+        }
+    });
+
+    ui.on_uninstall({
+        let weak = ui.as_weak();
+        let pending = pending.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            *pending.borrow_mut() = Some(Pending::Uninstall);
+            ui.set_dialog_title("Uninstall YT Downloader?".into());
+            ui.set_dialog_text(
+                "This removes the app and everything it put on this computer: yt-dlp, ffmpeg, your settings \
+                 and the downloads list. Running downloads are stopped.\n\nYour downloaded videos are kept."
+                    .into(),
+            );
+            ui.set_dialog_primary("Uninstall".into());
+            ui.set_dialog_secondary("".into());
+            ui.set_dialog_check_label("".into());
+            ui.set_dialog_visible(true);
         }
     });
 

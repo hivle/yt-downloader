@@ -23,7 +23,7 @@ pub fn remember_exe() {
     EXE.get_or_init(|| std::env::current_exe().ok());
 }
 
-fn exe_path() -> Res<PathBuf> {
+pub(crate) fn exe_path() -> Res<PathBuf> {
     EXE.get_or_init(|| std::env::current_exe().ok())
         .clone()
         .ok_or_else(|| "couldn't find the program's own file".into())

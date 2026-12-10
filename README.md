@@ -161,8 +161,16 @@ Hover over any icon and the bar at the bottom of the window explains it.
 | Downloads (default) | `Videos\YouTube` | `~/Movies/YouTube` | `~/Videos/YouTube` |
 | yt-dlp, ffmpeg, settings, downloads list and its pictures, log | `%LOCALAPPDATA%\YtDownloader` | `~/Library/Application Support/YtDownloader` | `~/.local/share/YtDownloader` |
 
-To remove the app completely, delete the app file and that second folder. On
-Linux, also delete `~/.local/share/applications/yt-downloader.desktop` and
+## Uninstalling
+
+Open settings (the sliders icon) and press **Uninstall** at the end of the
+Version row. After you confirm, the app removes itself and everything it put
+on the computer: yt-dlp, ffmpeg, your settings, the downloads list and, on
+Linux, its launcher and icon. Your downloaded videos are kept.
+
+To do it by hand instead, delete the app file and the second folder in the
+table above. On Linux, also delete
+`~/.local/share/applications/yt-downloader.desktop` and
 `~/.local/share/icons/hicolor/256x256/apps/yt-downloader.png`.
 
 ## Build it yourself
