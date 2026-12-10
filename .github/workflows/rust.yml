@@ -1,8 +1,10 @@
 name: Build and release
 
 # Builds the app for Windows, macOS and Linux, runs a small test download on
-# each, saves a screenshot per system to docs/rust/, and publishes the builds
-# as the latest release.
+# each, and saves a screenshot per system to docs/rust/.
+#
+# A push to the branch only builds and tests. A new version is published only
+# when a tag like v26 is created: "v" and a whole number, higher than the last.
 on:
   push:
     branches:
@@ -10,6 +12,8 @@ on:
     paths:
       - 'rust/**'
       - '.github/workflows/rust.yml'
+    tags:
+      - 'v*'
   workflow_dispatch:
 
 permissions:
@@ -37,6 +41,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # A tag build takes its version number from the tag. Other builds have
+      # none, so they never offer themselves as an update.
+      - name: Version
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.ref_type }}" != "tag" ]; then exit 0; fi
+          n="${GITHUB_REF_NAME#v}"
+          case "$n" in
+            ''|*[!0-9]*) echo "::error::The tag must be v followed by a whole number, like v26."; exit 1 ;;
+          esac
+          latest=$(cat docs/rust/latest.txt 2>/dev/null || echo 0)
+          if [ "$n" -le "$latest" ]; then
+            echo "::error::Version $n is not higher than the latest published version ($latest)."; exit 1
+          fi
+          echo "number=$n" >> "$GITHUB_OUTPUT"
+
       - name: Install Linux packages
         if: matrix.name == 'linux'
         run: |
@@ -51,7 +72,7 @@ jobs:
         working-directory: rust
         env:
           # Baked into the app so it can tell when a newer build exists.
-          YTD_BUILD: ${{ github.run_number }}
+          YTD_BUILD: ${{ steps.ver.outputs.number }}
         run: cargo build --release --locked
 
       - name: Prepare a local test video server
@@ -185,7 +206,7 @@ jobs:
             <key>CFBundleIconFile</key><string>AppIcon</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>0.1.0</string>
-            <key>CFBundleVersion</key><string>${{ github.run_number }}</string>
+            <key>CFBundleVersion</key><string>${{ steps.ver.outputs.number || '0' }}</string>
             <key>LSMinimumSystemVersion</key><string>11.0</string>
             <key>NSHighResolutionCapable</key><true/>
           </dict></plist>
@@ -212,29 +233,43 @@ jobs:
           pattern: out-*
           merge-multiple: true
 
-      - name: Publish pre-release
+      - name: Publish the release
         id: release
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
           files=(collected/YtDownloader-rust-*)
-          if [ ${#files[@]} -lt 3 ]; then echo "Not every system built; not publishing."; exit 0; fi
-          # The tag keeps its original "rust-preview-" prefix because installed
-          # copies of the app build their update download link from it.
-          gh release create "rust-preview-${{ github.run_number }}" "${files[@]}" \
-            --repo "${{ github.repository }}" \
-            --target "${{ github.sha }}" \
-            --latest \
-            --title "YT Downloader ${{ github.run_number }}" \
-            --notes "Windows, macOS (Apple chip) and Linux builds. See the README for how to install."
-          echo "published=true" >> "$GITHUB_OUTPUT"
+          if [ ${#files[@]} -lt 3 ]; then echo "::error::Not every system built; not publishing."; exit 1; fi
+          TAG="${GITHUB_REF_NAME}"
+          NUMBER="${TAG#v}"
+          # The tag may have been made by drafting a release on GitHub, in which
+          # case the release is already there and only needs its files.
+          if gh release view "$TAG" --repo "${{ github.repository }}" > /dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --repo "${{ github.repository }}" --clobber
+            gh release edit "$TAG" --repo "${{ github.repository }}" --draft=false --latest
+          else
+            gh release create "$TAG" "${files[@]}" \
+              --repo "${{ github.repository }}" \
+              --verify-tag \
+              --latest \
+              --title "YT Downloader $NUMBER" \
+              --notes "Windows, macOS (Apple chip) and Linux builds. See the README for how to install."
+          fi
+          echo "number=$NUMBER" >> "$GITHUB_OUTPUT"
 
       - name: Commit screenshots and the latest build number
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          BRANCH="${{ github.ref_name }}"
+          # A tag is not a branch: its screenshots and number go to the main branch.
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            BRANCH="${{ github.event.repository.default_branch }}"
+          else
+            BRANCH="${{ github.ref_name }}"
+          fi
+          NUMBER="${{ steps.release.outputs.number }}"
           # Start from the branch as it is now, add our files, push. If someone
           # else pushed in between, start again from the new state.
           for attempt in 1 2 3 4; do
@@ -242,11 +277,11 @@ jobs:
             git reset --hard "origin/$BRANCH"
             mkdir -p docs/rust
             cp collected/*.png docs/rust/ 2>/dev/null || true
-            if [ "${{ steps.release.outputs.published }}" = "true" ]; then
+            if [ -n "$NUMBER" ]; then
               # Never move the number backwards.
               current=$(cat docs/rust/latest.txt 2>/dev/null || echo 0)
-              if [ "${{ github.run_number }}" -gt "$current" ]; then
-                echo "${{ github.run_number }}" > docs/rust/latest.txt
+              if [ "$NUMBER" -gt "$current" ]; then
+                echo "$NUMBER" > docs/rust/latest.txt
               fi
             fi
             git add docs/rust
