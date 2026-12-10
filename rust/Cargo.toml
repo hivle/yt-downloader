@@ -34,4 +34,7 @@ panic = "abort"
 
 [target.'cfg(windows)'.dependencies]
 uiautomation = "0.24"
+
+# System tray (Windows) / menu bar (macOS) icon.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = { version = "0.21", default-features = false }

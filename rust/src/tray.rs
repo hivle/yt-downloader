@@ -1,5 +1,6 @@
-//! System-tray icon (Windows). The minimize button hides the window here;
-//! clicking the icon brings it back. Closing the window still quits the app.
+//! Icon in the system tray (Windows) or the menu bar (macOS) that the window can
+//! hide to. On Windows the minimize button hides it and close still quits; on
+//! macOS the red close button hides it and Quit is in the icon's menu.
 
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -25,6 +26,18 @@ fn fallback_icon() -> Option<Icon> {
     Icon::from_rgba(rgba, w, h).ok()
 }
 
+/// Resource 1 is the icon embedded in the exe by the build script.
+#[cfg(windows)]
+fn app_icon() -> Option<Icon> {
+    Icon::from_resource(1, None).ok()
+}
+
+/// The app icon as raw 44x44 pixels (22 points on a Retina menu bar).
+#[cfg(not(windows))]
+fn app_icon() -> Option<Icon> {
+    Icon::from_rgba(include_bytes!("../assets/tray-44.rgba").to_vec(), 44, 44).ok()
+}
+
 impl Tray {
     /// Must be called on the thread that runs the window's event loop.
     pub fn new() -> Option<Tray> {
@@ -34,11 +47,12 @@ impl Tray {
         menu.append(&show).ok()?;
         menu.append(&quit).ok()?;
 
-        // Resource 1 is the icon embedded in the exe by the build script.
-        let icon = Icon::from_resource(1, None).ok().or_else(fallback_icon)?;
+        let icon = app_icon().or_else(fallback_icon)?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
+            // Windows: a click reopens the window and a right-click shows the menu.
+            // macOS: a click shows the menu, as menu bar icons usually do.
+            .with_menu_on_left_click(cfg!(target_os = "macos"))
             .with_tooltip("YT Downloader")
             .with_icon(icon)
             .build()

@@ -2,7 +2,7 @@
 
 mod browser;
 mod tools;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod tray;
 mod updates;
 
@@ -1191,53 +1191,99 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     });
-    // On Windows the minimize button hides the app to the system tray; the tray
-    // icon brings it back. Elsewhere (or if the tray icon couldn't be made) it
-    // minimizes normally.
-    #[cfg(windows)]
-    let tray = tray::Tray::new();
-    #[cfg(windows)]
-    let has_tray = tray.is_some();
-    #[cfg(not(windows))]
-    let has_tray = false;
-    ui.set_tray_available(has_tray);
+    // The window can hide to an icon: the system tray on Windows (minimize
+    // button; close still quits) and the menu bar on macOS (red close button;
+    // Quit is in the icon's menu). Elsewhere, or if the icon couldn't be made,
+    // minimize and close behave normally.
+    let has_tray = Rc::new(std::cell::Cell::new(false));
+    let hide_to_tray = {
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        Rc::new(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if !ui.get_toast().is_empty() {
+                return; // already on its way
+            }
+            // Say where the window is going, then hide it a moment later.
+            ui.set_toast(
+                if cfg!(target_os = "macos") {
+                    "Still running in the menu bar.\nClick its icon there to open it again."
+                } else {
+                    "Still running in the system tray.\nClick the tray icon to open it again."
+                }
+                .into(),
+            );
+            let weak = weak.clone();
+            let shared = shared.clone();
+            slint::Timer::single_shot(Duration::from_millis(1400), move || {
+                if let Some(ui) = weak.upgrade() {
+                    shared.window_hidden.store(true, Ordering::Relaxed);
+                    ui.window().with_winit_window(|w| w.set_visible(false));
+                    ui.set_toast("".into());
+                }
+            });
+        })
+    };
 
     ui.on_minimize({
         let weak = ui.as_weak();
-        let shared = shared.clone();
+        let has_tray = has_tray.clone();
+        let hide_to_tray = hide_to_tray.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return };
-            if has_tray {
-                // Say where the window is going, then hide it a moment later.
-                if !ui.get_toast().is_empty() {
-                    return; // already on its way to the tray
-                }
-                ui.set_toast("Still running in the system tray.\nClick the tray icon to open it again.".into());
-                let weak = weak.clone();
-                let shared = shared.clone();
-                slint::Timer::single_shot(Duration::from_millis(1400), move || {
-                    if let Some(ui) = weak.upgrade() {
-                        shared.window_hidden.store(true, Ordering::Relaxed);
-                        ui.window().with_winit_window(|w| w.set_visible(false));
-                        ui.set_toast("".into());
-                    }
-                });
+            if has_tray.get() {
+                hide_to_tray();
             } else {
                 ui.window().set_minimized(true);
             }
         }
     });
 
-    #[cfg(windows)]
-    let _tray_timer = {
-        let timer = slint::Timer::default();
-        if let Some(tray) = tray {
+    // macOS: the system's red close button hides to the menu bar instead of quitting.
+    ui.window().on_close_requested({
+        let has_tray = has_tray.clone();
+        let hide_to_tray = hide_to_tray.clone();
+        move || {
+            if cfg!(target_os = "macos") && has_tray.get() {
+                hide_to_tray();
+                slint::CloseRequestResponse::KeepWindowShown
+            } else {
+                let _ = slint::quit_event_loop();
+                slint::CloseRequestResponse::HideWindow
+            }
+        }
+    });
+
+    #[cfg(any(windows, target_os = "macos"))]
+    let _tray_timers = {
+        let slot: Rc<RefCell<Option<tray::Tray>>> = Rc::new(RefCell::new(None));
+
+        // Create the icon once the event loop is running (macOS requires that).
+        let create = slint::Timer::default();
+        create.start(slint::TimerMode::SingleShot, Duration::from_millis(200), {
+            let slot = slot.clone();
+            let has_tray = has_tray.clone();
             let weak = ui.as_weak();
-            let shared_for_tray = shared.clone();
-            timer.start(slint::TimerMode::Repeated, Duration::from_millis(150), move || {
-                match tray.poll() {
+            move || {
+                if let Some(tray) = tray::Tray::new() {
+                    *slot.borrow_mut() = Some(tray);
+                    has_tray.set(true);
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_tray_available(true);
+                    }
+                }
+            }
+        });
+
+        let poll = slint::Timer::default();
+        poll.start(slint::TimerMode::Repeated, Duration::from_millis(150), {
+            let weak = ui.as_weak();
+            let shared = shared.clone();
+            move || {
+                let action = slot.borrow().as_ref().and_then(|t| t.poll());
+                match action {
                     Some(tray::Action::Show) => {
-                        shared_for_tray.window_hidden.store(false, Ordering::Relaxed);
+                        shared.window_hidden.store(false, Ordering::Relaxed);
                         if let Some(ui) = weak.upgrade() {
                             ui.window().with_winit_window(|w| {
                                 w.set_visible(true);
@@ -1251,9 +1297,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     None => {}
                 }
-            });
-        }
-        timer
+            }
+        });
+        (create, poll)
     };
     ui.on_toggle_maximize({
         let weak = ui.as_weak();
