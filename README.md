@@ -59,12 +59,14 @@ follows.
 
 ## Using it
 
-1. **Copy a video link**, the way you would to share it.
-2. **Press Download.** The app takes the link from your clipboard and starts.
-   It looks at the clipboard only at the moment you press the button. On
-   Windows and macOS you can skip the copying: open the video in your browser
-   and press **Grab from browser**.
-3. **Find the file.** Open settings (the sliders icon) and press the arrow icon
+1. **Give it a link.** Any of these works:
+   - Copy a video link and press **Download**. With the link bar empty, the app
+     takes the link from your clipboard. It looks at the clipboard only at the
+     moment you press the button.
+   - Paste or type a link into the link bar and press **Download** or Enter.
+   - On Windows and macOS, open the video in your browser and press
+     **Grab from browser**.
+2. **Find the file.** Open settings (the sliders icon) and press the arrow icon
    next to the save folder.
 
 Each download gets its own progress bar. Two to four run at once and the rest
@@ -84,8 +86,8 @@ Hover over any icon and the bar at the bottom of the window explains it.
 |---|---|---|
 | Top right | Pin | Keeps the window above other windows |
 | Top right | Arrows pointing inward | Mini mode: a small strip that stays on top |
-| Beside Download | Music note | Audio only, on or off |
-| Beside Download | Sliders | Opens settings |
+| Beside the link bar | Music note | Audio only, on or off |
+| Beside the link bar | Sliders | Opens settings |
 | In settings, by the quality list | Three dots | Short quality list or every resolution |
 | On a finished download | Cross | Removes it from the list. It asks first, with a tick box to also delete the file. That delete is permanent: the file does not go to the recycle bin |
 | On a running download | Square | Cancels it |
@@ -100,14 +102,14 @@ Hover over any icon and the bar at the bottom of the window explains it.
   sharper version it keeps for Premium members. It requires being signed in to
   a YouTube Premium account in your browser. If the app finds no such login it
   stops and explains why, and offers the best regular quality instead.
-- **Audio only.** The music-note icon beside the Download button switches to
+- **Audio only.** The music-note icon beside the link bar switches to
   audio. The list then offers the best available audio in its original format,
   M4A without conversion, or MP3 at 320, 192 or 128 kbps.
-- **Sign in.** *Automatic* or *Off*. With Automatic, downloads run without any
-  login, and only when a site refuses a video (age-restricted, private,
-  members-only) does the app retry using the site logins saved in the browsers
-  on your computer, your default browser first. If none works, a pop-up
-  explains what to do.
+- **Sign in.** A switch. On: downloads run without any login, and only when a
+  site refuses a video (age-restricted, private, members-only) does the app
+  retry using the site logins saved in the browsers on your computer, your
+  default browser first. If none works, a pop-up explains what to do. Off: the
+  app never uses your browser logins.
 - **Save to.** The folder downloads go to. The folder icon changes it.
 
 ### Good to know

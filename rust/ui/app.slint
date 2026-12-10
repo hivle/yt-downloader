@@ -1,4 +1,4 @@
-import { LineEdit, ComboBox, ScrollView, CheckBox, TextEdit, Palette } from "std-widgets.slint";
+import { LineEdit, ComboBox, ScrollView, CheckBox, TextEdit, Switch, Palette } from "std-widgets.slint";
 
 export struct Job {
     id: int,
@@ -243,6 +243,13 @@ export component AppWindow inherits Window {
 
     // Copies the clipboard into `url` and starts the download. The clipboard is
     // read only at this moment, when the user presses the button.
+    function download-now() {
+        if (root.url != "") {
+            root.download();
+        } else {
+            root.download-from-clipboard();
+        }
+    }
     function download-from-clipboard() {
         clip.text = "";
         clip.select-all();
@@ -254,7 +261,11 @@ export component AppWindow inherits Window {
     in property <[string]> qualities;
     in-out property <int> quality-index;
     in property <[string]> browsers;
-    in-out property <int> browser-index;
+    in-out property <int> browser-index;   // 0 = sign in automatically, 1 = off
+    // The same setting as a switch; the two are kept in step.
+    in-out property <bool> sign-in-on: root.browser-index == 0;
+    changed sign-in-on => { root.browser-index = root.sign-in-on ? 0 : 1; }
+    changed browser-index => { root.sign-in-on = root.browser-index == 0; }
     in property <string> save-dir;
     in-out property <bool> on-top;
     in property <string> status: "Starting…";
@@ -485,47 +496,30 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // Actions, with the settings panel sliding open underneath.
+            // Link bar, with the settings panel sliding open underneath.
             VerticalLayout {
                 spacing: 0px;
                 HorizontalLayout {
                     spacing: 8px;
-                    Btn {
-                        text: root.audio-mode ? "Download audio" : "Download";
-                        icon: root.audio-mode ? Icons.note : Icons.download;
-                        primary: true;
-                        height: 42px;
-                        font-size: 14px;
+                    LineEdit {
                         horizontal-stretch: 1;
-                        clicked => { root.download-from-clipboard(); }
+                        height: 34px;
+                        placeholder-text: "Paste a link, or just copy one and press Download";
+                        text <=> root.url;
+                        accepted => { root.download-now(); }
                     }
-                    if root.grab-supported: Btn {
-                        text: "Grab from browser";
-                        icon: Icons.browser;
-                        lit: root.grab-ready;
-                        height: 42px;
-                        font-size: 14px;
-                        horizontal-stretch: 1;
-                        clicked => { root.grab(); }
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        audio-btn := IconBtn {
-                            icon: Icons.note;
-                            active: root.audio-mode;
-                            clicked => {
-                                root.audio-mode = !root.audio-mode;
-                                root.qualities-mode-changed();
-                            }
+                    audio-btn := IconBtn {
+                        icon: Icons.note;
+                        active: root.audio-mode;
+                        clicked => {
+                            root.audio-mode = !root.audio-mode;
+                            root.qualities-mode-changed();
                         }
                     }
-                    VerticalLayout {
-                        alignment: center;
-                        gear := IconBtn {
-                            icon: Icons.sliders;
-                            active: root.show-settings;
-                            clicked => { root.show-settings = !root.show-settings; }
-                        }
+                    gear := IconBtn {
+                        icon: Icons.sliders;
+                        active: root.show-settings;
+                        clicked => { root.show-settings = !root.show-settings; }
                     }
                 }
                 Rectangle {
@@ -588,12 +582,25 @@ export component AppWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: 10px;
                                     Caption { text: "Sign in"; width: 62px; vertical-alignment: center; }
-                                    ComboBox {
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Switch {
+                                            checked <=> root.sign-in-on;
+                                            toggled => {
+                                                root.browser-index = self.checked ? 0 : 1;
+                                                root.settings-changed();
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        text: root.sign-in-on
+                                            ? "On: uses your browser login when needed"
+                                            : "Off: never uses your browser login";
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
                                         horizontal-stretch: 1;
-                                        height: 34px;
-                                        model: root.browsers;
-                                        current-index <=> root.browser-index;
-                                        selected => { root.settings-changed(); }
                                     }
                                 }
                                 HorizontalLayout {
@@ -638,6 +645,29 @@ export component AppWindow inherits Window {
                 }
             }
 
+            // Actions
+            HorizontalLayout {
+                spacing: 8px;
+                Btn {
+                    text: root.audio-mode ? "Download audio" : "Download";
+                    icon: root.audio-mode ? Icons.note : Icons.download;
+                    primary: true;
+                    height: 42px;
+                    font-size: 14px;
+                    horizontal-stretch: 1;
+                    clicked => { root.download-now(); }
+                }
+                if root.grab-supported: Btn {
+                    text: "Grab from browser";
+                    icon: Icons.browser;
+                    lit: root.grab-ready;
+                    height: 42px;
+                    font-size: 14px;
+                    horizontal-stretch: 1;
+                    clicked => { root.grab(); }
+                }
+            }
+
             Rectangle { height: 2px; }
 
             // Downloads header
@@ -675,8 +705,8 @@ export component AppWindow inherits Window {
                     }
                     Text {
                         text: root.grab-supported
-                            ? "Copy a video link and press Download, or open the video in your browser and press Grab from browser."
-                            : "Copy a video link, then press Download.";
+                            ? "Copy or paste a video link and press Download, or open the video in your browser and press Grab from browser."
+                            : "Copy or paste a video link, then press Download.";
                         color: Theme.muted;
                         font-size: 12px;
                         horizontal-alignment: center;

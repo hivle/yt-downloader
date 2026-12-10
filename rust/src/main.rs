@@ -1217,7 +1217,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = weak.upgrade() else { return };
             let text = ui.get_url().to_string();
             ui.set_url("".into());
-            queue_links(text, "No link on the clipboard. Copy a video link, then press Download.");
+            queue_links(text, "No link in the box or on the clipboard. Copy a video link, then press Download.");
         }
     });
 
