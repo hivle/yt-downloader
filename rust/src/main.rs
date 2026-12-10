@@ -277,8 +277,21 @@ fn url_is_youtube_channel(url: &str) -> bool {
 }
 
 fn extract_url(text: &str) -> Option<String> {
+    extract_urls(text).into_iter().next()
+}
+
+/// Every web link in the text, in order, without repeats.
+fn extract_urls(text: &str) -> Vec<String> {
     let re = Regex::new(r#"https?://[^\s<>"']+"#).unwrap();
-    re.find(text.trim()).map(|m| m.as_str().to_string())
+    let mut urls: Vec<String> = Vec::new();
+    for m in re.find_iter(text) {
+        // Punctuation right after a link belongs to the sentence, not the link.
+        let url = m.as_str().trim_end_matches(|c| matches!(c, ',' | '.' | ';' | ')' | ']')).to_string();
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    urls
 }
 
 /// Detailed output (everything yt-dlp prints) goes to a file in the app's data
@@ -1114,21 +1127,25 @@ fn main() -> Result<(), slint::PlatformError> {
         })
     };
 
-    ui.on_download({
+    // Starts downloads for the links found in `text`. One link gets the usual
+    // playlist / channel question. Several links start straight away, each as a
+    // single video; whole channels are left out of a bulk download.
+    let queue_links = {
         let weak = ui.as_weak();
         let pending = pending.clone();
         let start_job = start_job.clone();
         let set_mini = set_mini.clone();
-        move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let Some(url) = extract_url(&ui.get_url()) else {
-                ui.set_status("Paste a video link first.".into());
+        Rc::new(move |text: String, nothing_found: &str| -> bool {
+            let Some(ui) = weak.upgrade() else { return false };
+            let urls = extract_urls(&text);
+            if urls.is_empty() {
+                ui.set_status(nothing_found.into());
                 ui.set_status_ok(false);
-                return;
-            };
+                return false;
+            }
             let q = QUALITIES[selected_quality(&ui)];
-            let mut req = Request {
-                url: url.clone(),
+            let request = |url: &str| Request {
+                url: url.to_string(),
                 out_dir: ui.get_save_dir().to_string(),
                 height: q.1.to_string(),
                 audio: q.2.to_string(),
@@ -1139,6 +1156,29 @@ fn main() -> Result<(), slint::PlatformError> {
                 browser: None,
                 auto_sign_in: ui.get_browser_index() == 0,
             };
+
+            if urls.len() > 1 {
+                let (channels, videos): (Vec<&String>, Vec<&String>) =
+                    urls.iter().partition(|u| url_is_youtube_channel(u));
+                for url in &videos {
+                    start_job(request(url));
+                }
+                let mut status = format!("Started {} downloads.", videos.len());
+                if !channels.is_empty() {
+                    status.push_str(&format!(
+                        " Left out {} channel link(s): download a channel on its own.",
+                        channels.len()
+                    ));
+                }
+                ui.set_status(status.into());
+                ui.set_status_ok(channels.is_empty());
+                return true;
+            }
+
+            let url = urls[0].clone();
+            let mut req = request(&url);
+            ui.set_status("".into());
+            ui.set_status_ok(true);
 
             // The question below doesn't fit in the mini window.
             if url_is_youtube_channel(&url) || url_has_playlist(&url) {
@@ -1164,6 +1204,31 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_dialog_visible(true);
             } else {
                 start_job(req);
+            }
+            true
+        })
+    };
+
+    // The Download button: the window has just copied the clipboard into `url`.
+    ui.on_download({
+        let weak = ui.as_weak();
+        let queue_links = queue_links.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let text = ui.get_url().to_string();
+            ui.set_url("".into());
+            queue_links(text, "No link on the clipboard. Copy a video link, then press Download.");
+        }
+    });
+
+    // The links box in settings: one link or many.
+    ui.on_download_links({
+        let weak = ui.as_weak();
+        let queue_links = queue_links.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if queue_links(ui.get_links().to_string(), "No links in the box. Paste one or more video links first.") {
+                ui.set_links("".into());
             }
         }
     });
@@ -1700,7 +1765,14 @@ fn main() -> Result<(), slint::PlatformError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{error_needs_sign_in, quality_suffix, starting_quality, Request, Settings, QUALITIES};
+    use super::{error_needs_sign_in, extract_urls, quality_suffix, starting_quality, Request, Settings, QUALITIES};
+
+    #[test]
+    fn finds_every_link_once() {
+        let text = "https://youtu.be/a\nsome words https://vimeo.com/1, and\nhttps://youtu.be/a again\n";
+        assert_eq!(extract_urls(text), vec!["https://youtu.be/a", "https://vimeo.com/1"]);
+        assert!(extract_urls("no links here").is_empty());
+    }
 
     #[test]
     fn default_quality_is_1080p_and_old_default_moves_once() {

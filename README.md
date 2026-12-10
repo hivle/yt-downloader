@@ -59,13 +59,22 @@ follows.
 
 ## Using it
 
-1. **Give it a link.** Paste a video link into the box (the clipboard icon
-   pastes for you), or on Windows and macOS open the video in your browser and
-   press **Grab from browser**.
-2. **Press Download.** Each download gets its own progress bar. Two to four run
-   at once and the rest wait their turn.
+1. **Copy a video link**, the way you would to share it.
+2. **Press Download.** The app takes the link from your clipboard and starts.
+   It looks at the clipboard only at the moment you press the button. On
+   Windows and macOS you can skip the copying: open the video in your browser
+   and press **Grab from browser**.
 3. **Find the file.** Open settings (the sliders icon) and press the arrow icon
    next to the save folder.
+
+Each download gets its own progress bar. Two to four run at once and the rest
+wait their turn.
+
+**Several links at once:** open settings, paste the links into the **Links**
+box, one per line, and press **Download these links**. Repeated links are
+downloaded once, and anything that isn't a link is ignored. In a bulk download
+a playlist link downloads just its one video, and channel links are left out;
+download those on their own so the app can ask what you want.
 
 ### What the icons do
 
@@ -75,9 +84,8 @@ Hover over any icon and the bar at the bottom of the window explains it.
 |---|---|---|
 | Top right | Pin | Keeps the window above other windows |
 | Top right | Arrows pointing inward | Mini mode: a small strip that stays on top |
-| Next to the link box | Clipboard | Pastes a link |
-| Next to the link box | Sliders | Opens settings |
-| In settings, by the quality list | Music note | Audio only, on or off |
+| Beside Download | Music note | Audio only, on or off |
+| Beside Download | Sliders | Opens settings |
 | In settings, by the quality list | Three dots | Short quality list or every resolution |
 | On a finished download | Cross | Removes it from the list. It asks first, with a tick box to also delete the file. That delete is permanent: the file does not go to the recycle bin |
 | On a running download | Square | Cancels it |
@@ -92,7 +100,7 @@ Hover over any icon and the bar at the bottom of the window explains it.
   sharper version it keeps for Premium members. It requires being signed in to
   a YouTube Premium account in your browser. If the app finds no such login it
   stops and explains why, and offers the best regular quality instead.
-- **Audio only.** The music-note icon beside the quality list switches to
+- **Audio only.** The music-note icon beside the Download button switches to
   audio. The list then offers the best available audio in its original format,
   M4A without conversion, or MP3 at 320, 192 or 128 kbps.
 - **Sign in.** *Automatic* or *Off*. With Automatic, downloads run without any
@@ -118,7 +126,8 @@ Hover over any icon and the bar at the bottom of the window explains it.
   quits. On macOS, the red close button hides the app to an icon in the menu
   bar; click that icon for Show and Quit. Either way a short message says where
   the window went, and downloads keep running.
-- **Dragging a link onto the window does not work.** Use paste or Grab from browser.
+- **Dragging a link onto the window does not work.** Copy the link and press
+  Download, or use Grab from browser.
 - **Grab from browser is not available on Linux.**
 
 ## Updates

@@ -1,4 +1,4 @@
-import { LineEdit, ComboBox, ScrollView, CheckBox, Palette } from "std-widgets.slint";
+import { LineEdit, ComboBox, ScrollView, CheckBox, TextEdit, Palette } from "std-widgets.slint";
 
 export struct Job {
     id: int,
@@ -237,7 +237,20 @@ export component AppWindow inherits Window {
     // own buttons are kept and simply sit on top of the header.
     no-frame: root.custom-frame;
 
-    in-out property <string> url;
+    in-out property <string> url;     // what Download acts on (filled from the clipboard)
+    in-out property <string> links;   // the box in settings: one link or many
+    callback download-links();
+
+    // Copies the clipboard into `url` and starts the download. The clipboard is
+    // read only at this moment, when the user presses the button.
+    function download-from-clipboard() {
+        clip.text = "";
+        clip.select-all();
+        clip.paste();
+        root.url = clip.text;
+        clip.text = "";
+        root.download();
+    }
     in property <[string]> qualities;
     in-out property <int> quality-index;
     in property <[string]> browsers;
@@ -411,25 +424,13 @@ export component AppWindow inherits Window {
                 font-size: 14px;
                 clicked => { root.grab(); }
             }
-            if !root.grab-supported: HorizontalLayout {
-                spacing: 8px;
-                mini-input := LineEdit {
-                    horizontal-stretch: 1;
-                    height: 34px;
-                    placeholder-text: "Paste a video link";
-                    text <=> root.url;
-                    accepted => { root.download(); }
-                }
-                Btn {
-                    text: "Paste & download";
-                    primary: true;
-                    clicked => {
-                        mini-input.focus();
-                        mini-input.select-all();
-                        mini-input.paste();
-                        root.download();
-                    }
-                }
+            if !root.grab-supported: Btn {
+                text: "Download copied link";
+                icon: Icons.download;
+                primary: true;
+                height: 40px;
+                font-size: 14px;
+                clicked => { root.download-from-clipboard(); }
             }
             ProgressLine { value: root.mini-progress; }
             Text {
@@ -484,32 +485,47 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // Link, with the settings panel sliding open underneath.
+            // Actions, with the settings panel sliding open underneath.
             VerticalLayout {
                 spacing: 0px;
                 HorizontalLayout {
                     spacing: 8px;
-                    url-input := LineEdit {
+                    Btn {
+                        text: root.audio-mode ? "Download audio" : "Download";
+                        icon: root.audio-mode ? Icons.note : Icons.download;
+                        primary: true;
+                        height: 42px;
+                        font-size: 14px;
                         horizontal-stretch: 1;
-                        height: 34px;
-                        placeholder-text: "Paste a video link";
-                        text <=> root.url;
-                        accepted => { root.download(); }
+                        clicked => { root.download-from-clipboard(); }
                     }
-                    paste := IconBtn {
-                        icon: Icons.paste;
-                        size: 34px;
-                        clicked => {
-                            url-input.focus();
-                            url-input.select-all();
-                            url-input.paste();
+                    if root.grab-supported: Btn {
+                        text: "Grab from browser";
+                        icon: Icons.browser;
+                        lit: root.grab-ready;
+                        height: 42px;
+                        font-size: 14px;
+                        horizontal-stretch: 1;
+                        clicked => { root.grab(); }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        audio-btn := IconBtn {
+                            icon: Icons.note;
+                            active: root.audio-mode;
+                            clicked => {
+                                root.audio-mode = !root.audio-mode;
+                                root.qualities-mode-changed();
+                            }
                         }
                     }
-                    gear := IconBtn {
-                        icon: Icons.sliders;
-                        size: 34px;
-                        active: root.show-settings;
-                        clicked => { root.show-settings = !root.show-settings; }
+                    VerticalLayout {
+                        alignment: center;
+                        gear := IconBtn {
+                            icon: Icons.sliders;
+                            active: root.show-settings;
+                            clicked => { root.show-settings = !root.show-settings; }
+                        }
                     }
                 }
                 Rectangle {
@@ -525,6 +541,26 @@ export component AppWindow inherits Window {
                                 spacing: 8px;
                                 HorizontalLayout {
                                     spacing: 10px;
+                                    Caption { text: "Links"; width: 62px; }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 6px;
+                                        TextEdit {
+                                            height: 70px;
+                                            font-size: 12px;
+                                            wrap: no-wrap;
+                                            placeholder-text: "Paste one link, or several, one per line";
+                                            text <=> root.links;
+                                        }
+                                        Btn {
+                                            text: "Download these links";
+                                            icon: Icons.download;
+                                            clicked => { root.download-links(); }
+                                        }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
                                     Caption { text: root.audio-mode ? "Audio" : "Quality"; width: 62px; vertical-alignment: center; }
                                     ComboBox {
                                         horizontal-stretch: 1;
@@ -532,15 +568,6 @@ export component AppWindow inherits Window {
                                         model: root.qualities;
                                         current-index <=> root.quality-index;
                                         selected => { root.settings-changed(); }
-                                    }
-                                    audio-btn := IconBtn {
-                                        icon: Icons.note;
-                                        size: 34px;
-                                        active: root.audio-mode;
-                                        clicked => {
-                                            root.audio-mode = !root.audio-mode;
-                                            root.qualities-mode-changed();
-                                        }
                                     }
                                     more-btn := IconBtn {
                                         icon: Icons.more;
@@ -611,29 +638,6 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // Actions
-            HorizontalLayout {
-                spacing: 8px;
-                Btn {
-                    text: root.audio-mode ? "Download audio" : "Download";
-                    icon: root.audio-mode ? Icons.note : Icons.download;
-                    primary: true;
-                    height: 42px;
-                    font-size: 14px;
-                    horizontal-stretch: 1;
-                    clicked => { root.download(); }
-                }
-                if root.grab-supported: Btn {
-                    text: "Grab from browser";
-                    icon: Icons.browser;
-                    lit: root.grab-ready;
-                    height: 42px;
-                    font-size: 14px;
-                    horizontal-stretch: 1;
-                    clicked => { root.grab(); }
-                }
-            }
-
             Rectangle { height: 2px; }
 
             // Downloads header
@@ -671,8 +675,8 @@ export component AppWindow inherits Window {
                     }
                     Text {
                         text: root.grab-supported
-                            ? "Paste a link, or open a video in your browser and press Grab from browser."
-                            : "Paste a link above and press Download.";
+                            ? "Copy a video link and press Download, or open the video in your browser and press Grab from browser."
+                            : "Copy a video link, then press Download.";
                         color: Theme.muted;
                         font-size: 12px;
                         horizontal-alignment: center;
@@ -696,7 +700,6 @@ export component AppWindow inherits Window {
             Rectangle {
                 height: 30px;
                 property <string> hint: root.header-hint != "" ? root.header-hint
-                    : paste.hovered ? "Paste a link from the clipboard"
                     : audio-btn.hovered ? (root.audio-mode ? "Audio only is on. Click to go back to video" : "Audio only: download just the sound")
                     : more-btn.hovered ? (root.show-all-qualities ? "Showing every resolution. Click for the short list" : "More options: show every resolution")
                     : gear.hovered ? "Settings: " + root.qualities[root.quality-index] + " · " + root.browsers[root.browser-index]
@@ -715,6 +718,16 @@ export component AppWindow inherits Window {
                 }
             }
         }
+    }
+
+    // Never shown: receives the clipboard when Download is pressed.
+    clip := TextInput {
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        opacity: 0;
+        single-line: false;
     }
 
     // Thin outline plus resize grips, since there is no system window frame.
