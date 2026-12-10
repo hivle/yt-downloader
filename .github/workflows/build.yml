@@ -12,7 +12,6 @@ on:
       - '.github/workflows/screenshot.yml'
       - 'rust/**'
       - '.github/workflows/rust.yml'
-      - '.github/workflows/diag.yml'
   workflow_dispatch:
 
 permissions:

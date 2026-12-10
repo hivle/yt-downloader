@@ -327,3 +327,96 @@ pub fn ensure_ffmpeg(log: &dyn Fn(String)) -> Res<()> {
     log("ffmpeg ready.".into());
     Ok(())
 }
+
+/// Maps a browser identifier from the operating system to the name yt-dlp expects.
+fn browser_from_id(id: &str) -> Option<&'static str> {
+    let id = id.to_lowercase();
+    // Order matters: "chromium" must be tested before "chrome".
+    [
+        ("chromium", "chromium"),
+        ("chrome", "chrome"),
+        ("msedge", "edge"),
+        ("edge", "edge"),
+        ("firefox", "firefox"),
+        ("brave", "brave"),
+        ("opera", "opera"),
+        ("vivaldi", "vivaldi"),
+        ("safari", "safari"),
+    ]
+    .iter()
+    .find(|(needle, _)| id.contains(needle))
+    .map(|(_, name)| *name)
+}
+
+fn command_output(program: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args).stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // no console window
+    }
+    let out = cmd.output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The system's default web browser, as a yt-dlp browser name, if it is one yt-dlp can read.
+pub fn default_browser() -> Option<&'static str> {
+    if cfg!(windows) {
+        let out = command_output(
+            "reg",
+            &[
+                "query",
+                r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+                "/v",
+                "ProgId",
+            ],
+        )?;
+        let prog_id = out.lines().find(|l| l.contains("ProgId"))?.split_whitespace().last()?.to_string();
+        browser_from_id(&prog_id)
+    } else if cfg!(target_os = "macos") {
+        // No handler recorded for https means the user never changed it from Safari.
+        let out = command_output(
+            "defaults",
+            &["read", "com.apple.LaunchServices/com.apple.launchservices.secure", "LSHandlers"],
+        )
+        .unwrap_or_default();
+        let mut handler: Option<String> = None;
+        for block in out.split('}') {
+            if block.contains("LSHandlerURLScheme = https;") {
+                handler = block
+                    .lines()
+                    .find(|l| l.contains("LSHandlerRoleAll"))
+                    .and_then(|l| l.split('=').nth(1))
+                    .map(|v| v.trim().trim_matches(|c| c == '"' || c == ';').to_string());
+            }
+        }
+        match handler {
+            Some(id) => browser_from_id(&id),
+            None => Some("safari"),
+        }
+    } else {
+        let out = command_output("xdg-settings", &["get", "default-web-browser"])?;
+        browser_from_id(out.trim())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::browser_from_id;
+
+    #[test]
+    fn maps_system_browser_ids() {
+        assert_eq!(browser_from_id("ChromeHTML"), Some("chrome"));
+        assert_eq!(browser_from_id("MSEdgeHTM"), Some("edge"));
+        assert_eq!(browser_from_id("FirefoxURL-308046B0AF4A39CB"), Some("firefox"));
+        assert_eq!(browser_from_id("BraveHTML"), Some("brave"));
+        assert_eq!(browser_from_id("ChromiumHTM"), Some("chromium"));
+        assert_eq!(browser_from_id("com.google.chrome"), Some("chrome"));
+        assert_eq!(browser_from_id("com.apple.safari"), Some("safari"));
+        assert_eq!(browser_from_id("com.microsoft.edgemac"), Some("edge"));
+        assert_eq!(browser_from_id("chromium-browser.desktop"), Some("chromium"));
+        assert_eq!(browser_from_id("vivaldi-stable.desktop"), Some("vivaldi"));
+        assert_eq!(browser_from_id("some-unknown-thing"), None);
+    }
+}

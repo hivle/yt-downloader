@@ -34,8 +34,9 @@ const QUALITIES: &[(&str, &str, &str)] = &[
 ];
 const DEFAULT_QUALITY: usize = 5;
 
+/// Index 0 = no sign-in, index 1 = whatever the system's default browser is.
 const BROWSERS: &[&str] = &[
-    "None", "chrome", "edge", "firefox", "brave", "opera", "vivaldi", "chromium", "safari",
+    "None", "Default browser", "chrome", "edge", "firefox", "brave", "opera", "vivaldi", "chromium", "safari",
 ];
 
 #[derive(Serialize, Deserialize, Default)]
@@ -207,6 +208,10 @@ fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
     let mut args: Vec<String> = [
         "--newline",
         "--no-warnings",
+        // On Windows, yt-dlp drops every character outside the system code page
+        // from piped output unless told to write UTF-8.
+        "--encoding",
+        "utf-8",
         "--no-restrict-filenames",
         "--windows-filenames",
         // Real title and playlist position before each file. --print implies
@@ -496,7 +501,16 @@ fn main() -> Result<(), slint::PlatformError> {
     let labels: Vec<SharedString> = QUALITIES.iter().map(|q| q.0.into()).collect();
     ui.set_qualities(ModelRc::new(VecModel::from(labels)));
     ui.set_quality_index(settings.quality.filter(|&i| i < QUALITIES.len()).unwrap_or(DEFAULT_QUALITY) as i32);
-    let browsers: Vec<SharedString> = BROWSERS.iter().map(|b| (*b).into()).collect();
+    let detected_browser = tools::default_browser();
+    let browsers: Vec<SharedString> = BROWSERS
+        .iter()
+        .enumerate()
+        .map(|(i, b)| match (i, detected_browser) {
+            (1, Some(name)) => format!("Default browser ({name})").into(),
+            (1, None) => "Default browser (not detected)".into(),
+            _ => (*b).into(),
+        })
+        .collect();
     ui.set_browsers(ModelRc::new(VecModel::from(browsers)));
     ui.set_browser_index(settings.browser.filter(|&i| i < BROWSERS.len()).unwrap_or(0) as i32);
     ui.set_save_dir(settings.save_dir.unwrap_or_else(default_save_dir).into());
@@ -554,8 +568,16 @@ fn main() -> Result<(), slint::PlatformError> {
                 height: q.1.to_string(),
                 audio: q.2.to_string(),
                 playlist: false,
-                browser: (b > 0).then(|| BROWSERS[b].to_string()),
+                browser: match b {
+                    0 => None,
+                    1 => detected_browser.map(str::to_string),
+                    _ => Some(BROWSERS[b].to_string()),
+                },
             };
+
+            if b == 1 && detected_browser.is_none() {
+                append_log(&ui, "Couldn't tell which browser is your default, so this download runs without sign-in.");
+            }
 
             if url_is_youtube_channel(&url) {
                 req.playlist = true;

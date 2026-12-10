@@ -313,6 +313,10 @@ public static class YtDlpService
         {
             "--newline",
             "--no-warnings",
+            // On Windows, yt-dlp drops every character outside the system code page
+            // from piped output (titles became "Uber 50%"). The PYTHON* variables do
+            // nothing for the packaged yt-dlp; this option is what forces UTF-8.
+            "--encoding", "utf-8",
             "--no-restrict-filenames",
             "--windows-filenames",
             // Emit the real (unsanitized) title and playlist position before each

@@ -49,7 +49,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p testsrv out
-          head -c 300000 /dev/urandom > testsrv/fake.mp4
+          PY=$(command -v python3 || command -v python)
+          "$PY" -c "import os; open('testsrv/\\u5317\\u4eac\\u6c92\\u9322\\u4e86 Uber 50% \\u65e5\\u672c\\u8a9e \\ud55c\\uad6d\\uc5b4.mp4', 'wb').write(os.urandom(300000))"
+          ls testsrv
 
       # ---- Run the app with a test link, screenshot it, check the file arrived ----
       - name: Test run (Windows)
@@ -71,7 +73,7 @@ jobs:
           [Win]::SetProcessDPIAware() | Out-Null
           $srv = Start-Process python -ArgumentList "-m","http.server","8765","--bind","127.0.0.1" -WorkingDirectory testsrv -PassThru -WindowStyle Hidden
           Start-Sleep -Seconds 2
-          $p = Start-Process -FilePath rust\target\release\yt-downloader.exe -ArgumentList "http://127.0.0.1:8765/fake.mp4" -PassThru
+          $p = Start-Process -FilePath rust\target\release\yt-downloader.exe -ArgumentList "http://127.0.0.1:8765/%E5%8C%97%E4%BA%AC%E6%B2%92%E9%8C%A2%E4%BA%86%20Uber%2050%25%20%E6%97%A5%E6%9C%AC%E8%AA%9E%20%ED%95%9C%EA%B5%AD%EC%96%B4.mp4" -PassThru
           Start-Sleep -Seconds 100
           $p.Refresh()
           if ($p.HasExited) { throw "App exited early with code $($p.ExitCode)" }
@@ -92,7 +94,7 @@ jobs:
           Stop-Process -Id $p.Id -Force
           Stop-Process -Id $srv.Id -Force
           Get-ChildItem "$env:LOCALAPPDATA\YtDownloader" | Select-Object Name, Length
-          $files = Get-ChildItem "$env:USERPROFILE\Videos\YouTube" -Filter "fake*" -ErrorAction SilentlyContinue
+          $files = Get-ChildItem "$env:USERPROFILE\Videos\YouTube" -Filter "*Uber 50*" -ErrorAction SilentlyContinue
           if (-not $files) { throw "Test download did not produce a file" }
           $files | Select-Object Name, Length
 
@@ -103,27 +105,27 @@ jobs:
           sleep 2
           export SLINT_BACKEND=winit-software
           xvfb-run -a -s "-screen 0 560x700x24" bash -c '
-            rust/target/release/yt-downloader "http://127.0.0.1:8765/fake.mp4" > app.log 2>&1 &
+            rust/target/release/yt-downloader "http://127.0.0.1:8765/%E5%8C%97%E4%BA%AC%E6%B2%92%E9%8C%A2%E4%BA%86%20Uber%2050%25%20%E6%97%A5%E6%9C%AC%E8%AA%9E%20%ED%95%9C%EA%B5%AD%EC%96%B4.mp4" > app.log 2>&1 &
             sleep 100
             import -window root out/linux.png
           '
           cat app.log || true
           ls -la ~/.local/share/YtDownloader
           ls -la ~/Videos/YouTube/
-          ls ~/Videos/YouTube/fake* > /dev/null
+          ls ~/Videos/YouTube/*Uber\ 50*.mp4 > /dev/null
 
       - name: Test run (macOS)
         if: matrix.name == 'macos'
         run: |
           (cd testsrv && python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 &)
           sleep 2
-          rust/target/release/yt-downloader "http://127.0.0.1:8765/fake.mp4" > app.log 2>&1 &
+          rust/target/release/yt-downloader "http://127.0.0.1:8765/%E5%8C%97%E4%BA%AC%E6%B2%92%E9%8C%A2%E4%BA%86%20Uber%2050%25%20%E6%97%A5%E6%9C%AC%E8%AA%9E%20%ED%95%9C%EA%B5%AD%EC%96%B4.mp4" > app.log 2>&1 &
           sleep 100
           screencapture -x out/macos.png || echo "screencapture failed"
           cat app.log || true
           ls -la "$HOME/Library/Application Support/YtDownloader"
           ls -la ~/Movies/YouTube/
-          ls ~/Movies/YouTube/fake* > /dev/null
+          ls ~/Movies/YouTube/*Uber\ 50*.mp4 > /dev/null
 
       # ---- Package ----
       - name: Package (Windows)
