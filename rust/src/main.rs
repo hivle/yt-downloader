@@ -43,7 +43,10 @@ const QUALITIES: &[(&str, &str, &str, &str)] = &[
     ("Audio – MP3 192 kbps", "", "mp3", "192K"),
     ("Audio – MP3 128 kbps", "", "mp3", "128K"),
 ];
-const DEFAULT_QUALITY: usize = 5;
+/// Index into QUALITIES: 1080p. A video without 1080p gets the best it has below that.
+const DEFAULT_QUALITY: usize = 3;
+/// The default used to be 480p (index 5).
+const OLD_DEFAULT_QUALITY: usize = 5;
 
 /// Sign-in choices. Index 0: when a site demands a login, retry with the browser
 /// logins found on this computer. Index 1: never use them.
@@ -54,7 +57,20 @@ struct Settings {
     save_dir: Option<String>,
     quality: Option<usize>,
     sign_in_auto: Option<bool>,
+    /// Bumped when a default changes, so the old default can be moved along once.
+    defaults_version: Option<u32>,
     on_top: Option<bool>,
+}
+
+/// The quality to start with. Settings saved before the default moved from 480p
+/// to 1080p still hold 480p; those are moved to 1080p once. A quality the user
+/// picks after that is always kept, including 480p.
+fn starting_quality(settings: &Settings) -> usize {
+    match settings.quality.filter(|&i| i < QUALITIES.len()) {
+        Some(q) if q == OLD_DEFAULT_QUALITY && settings.defaults_version.unwrap_or(0) < 1 => DEFAULT_QUALITY,
+        Some(q) => q,
+        None => DEFAULT_QUALITY,
+    }
 }
 
 fn settings_path() -> PathBuf {
@@ -73,6 +89,7 @@ fn save_settings(ui: &AppWindow) {
         save_dir: Some(ui.get_save_dir().to_string()),
         quality: Some(ui.get_quality_index().max(0) as usize),
         sign_in_auto: Some(ui.get_browser_index() == 0),
+        defaults_version: Some(1),
         on_top: Some(ui.get_on_top()),
     };
     let _ = std::fs::create_dir_all(tools::app_dir());
@@ -730,7 +747,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let labels: Vec<SharedString> = QUALITIES.iter().map(|q| q.0.into()).collect();
     ui.set_qualities(ModelRc::new(VecModel::from(labels)));
-    ui.set_quality_index(settings.quality.filter(|&i| i < QUALITIES.len()).unwrap_or(DEFAULT_QUALITY) as i32);
+    ui.set_quality_index(starting_quality(&settings) as i32);
     let browsers: Vec<SharedString> = SIGN_IN.iter().map(|b| (*b).into()).collect();
     ui.set_browsers(ModelRc::new(VecModel::from(browsers)));
     ui.set_browser_index(if settings.sign_in_auto.unwrap_or(true) { 0 } else { 1 });
@@ -1365,7 +1382,21 @@ fn main() -> Result<(), slint::PlatformError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{error_needs_sign_in, quality_suffix, Request};
+    use super::{error_needs_sign_in, quality_suffix, starting_quality, Request, Settings, QUALITIES};
+
+    #[test]
+    fn default_quality_is_1080p_and_old_default_moves_once() {
+        assert_eq!(QUALITIES[starting_quality(&Settings::default())].1, "1080");
+        // Saved by an older version, still on the old 480p default: moved up.
+        let old = Settings { quality: Some(5), ..Default::default() };
+        assert_eq!(QUALITIES[starting_quality(&old)].1, "1080");
+        // Chosen after the change: 480p is respected.
+        let chosen = Settings { quality: Some(5), defaults_version: Some(1), ..Default::default() };
+        assert_eq!(QUALITIES[starting_quality(&chosen)].1, "480");
+        // Any other saved choice is kept.
+        let other = Settings { quality: Some(4), ..Default::default() };
+        assert_eq!(QUALITIES[starting_quality(&other)].1, "720");
+    }
 
     fn request(audio: &str, audio_quality: &str) -> Request {
         Request {
