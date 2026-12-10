@@ -176,26 +176,10 @@ table above. On Linux, also delete
 `~/.local/share/applications/yt-downloader.desktop` and
 `~/.local/share/icons/hicolor/256x256/apps/yt-downloader.png`.
 
-## Publishing a new version
-
-Pushing code does nothing on GitHub: no build, no release. A new version is
-built, tested and published when a tag is created whose name is `v` and a whole number higher
-than the last version, for example `v26`:
-
-- On GitHub: **Releases → Draft a new release → Choose a tag**, type `v26`,
-  choose **Create new tag**, and publish. The files are added a few minutes
-  later, once the build has passed on all three systems.
-- Or from a terminal: `git tag v26` and `git push origin v26`.
-
-Installed copies of the app then show their "newer version" reminder. If the
-build fails on any system, nothing is published.
-
-To check the code without publishing, open the **Actions** tab on GitHub,
-choose **Build and release** and press **Run workflow**.
-
 ## Build it yourself
 
-GitHub builds the app for all three systems and publishes it under
+Every change to the app is built and tested for all three systems on GitHub and
+published automatically under
 [Releases](https://github.com/hivle/yt-downloader/releases), so you normally
 don't need to. To build locally, install [Rust](https://rustup.rs) and run:
 

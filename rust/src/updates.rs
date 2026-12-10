@@ -68,7 +68,7 @@ fn sibling(exe: &PathBuf, suffix: &str) -> PathBuf {
 pub fn install(build: u64) -> Res<()> {
     let asset = asset_name().ok_or("this system can't update itself")?;
     let exe = exe_path()?;
-    let url = format!("{RELEASES_PAGE}/download/v{build}/{asset}");
+    let url = format!("{RELEASES_PAGE}/download/rust-preview-{build}/{asset}");
     let download = sibling(&exe, ".download");
     let new = sibling(&exe, ".new");
     let old = sibling(&exe, ".old");
