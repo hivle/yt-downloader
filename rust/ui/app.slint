@@ -1,4 +1,4 @@
-import { LineEdit, ComboBox, ScrollView, Switch, Palette } from "std-widgets.slint";
+import { LineEdit, ComboBox, ScrollView, Palette } from "std-widgets.slint";
 
 export struct Job {
     id: int,
@@ -21,19 +21,39 @@ global Theme {
     out property <brush> muted: dark ? #8f97a8 : #6b7280;
     out property <brush> accent: #6d5dfc;
     out property <brush> accent-hover: #5b4be6;
+    out property <brush> accent-soft: dark ? #2a2550 : #ecebff;
     out property <brush> ok: dark ? #34d399 : #059669;
     out property <brush> err: dark ? #f87171 : #dc2626;
 }
 
+// Line icons, drawn on a 24x24 grid.
+global Icons {
+    out property <string> bin: "M 4 7 L 20 7 M 9 7 L 9 4.5 L 15 4.5 L 15 7 M 6.5 7 L 7.5 20 L 16.5 20 L 17.5 7 M 10 10.5 L 10 16.5 M 14 10.5 L 14 16.5";
+    out property <string> cross: "M 6.5 6.5 L 17.5 17.5 M 17.5 6.5 L 6.5 17.5";
+    out property <string> stop: "M 7.5 7.5 L 16.5 7.5 L 16.5 16.5 L 7.5 16.5 Z";
+    out property <string> folder: "M 3.5 6 L 3.5 18.5 L 20.5 18.5 L 20.5 8.5 L 12 8.5 L 10 6 Z";
+    out property <string> open: "M 10 5 L 5 5 L 5 19 L 19 19 L 19 14 M 13.5 5 L 19 5 L 19 10.5 M 19 5 L 11 13";
+    out property <string> paste: "M 8.5 5 L 5.5 5 L 5.5 20.5 L 18.5 20.5 L 18.5 5 L 15.5 5 M 8.5 3.5 L 15.5 3.5 L 15.5 7 L 8.5 7 Z M 9 12 L 15 12 M 9 16 L 13 16";
+    out property <string> pin: "M 9 3.5 L 15 3.5 L 14.2 10 L 17.5 13.5 L 6.5 13.5 L 9.8 10 Z M 12 13.5 L 12 20.5";
+    out property <string> shrink: "M 20 4 L 14 10 M 14 5 L 14 10 L 19 10 M 4 20 L 10 14 M 5 14 L 10 14 L 10 19";
+    out property <string> expand: "M 14 10 L 20 4 M 15 4 L 20 4 L 20 9 M 10 14 L 4 20 M 4 15 L 4 20 L 9 20";
+    out property <string> sweep: "M 4 6.5 L 20 6.5 M 4 12 L 12.5 12 M 4 17.5 L 10 17.5 M 15 14.5 L 20.5 20 M 20.5 14.5 L 15 20";
+    out property <string> download: "M 12 4 L 12 15 M 7 10.5 L 12 15.5 L 17 10.5 M 5 20 L 19 20";
+    out property <string> sliders: "M 4 7 L 10 7 M 14 7 L 20 7 M 10 5 L 14 5 L 14 9 L 10 9 Z M 4 17 L 8 17 M 12 17 L 20 17 M 8 15 L 12 15 L 12 19 L 8 19 Z";
+    out property <string> browser: "M 3.5 5 L 20.5 5 L 20.5 19 L 3.5 19 Z M 3.5 9 L 20.5 9 M 6 7 L 6.5 7 M 8.5 7 L 9 7";
+}
+
+// Button with words, and optionally an icon in front of them.
 component Btn inherits Rectangle {
     in property <string> text;
+    in property <string> icon;
     in property <bool> primary;
     in property <bool> enabled: true;
     in property <length> font-size: 13px;
     callback clicked;
 
     height: 34px;
-    min-width: label.preferred-width + 28px;
+    min-width: content.preferred-width + 28px;
     horizontal-stretch: 0;
     border-radius: 9px;
     opacity: root.enabled ? 1 : 0.5;
@@ -42,16 +62,69 @@ component Btn inherits Rectangle {
         : (ta.has-hover ? Theme.soft-hover : Theme.soft);
     animate background { duration: 120ms; }
 
-    label := Text {
-        text: root.text;
-        color: root.primary ? white : Theme.text;
-        font-size: root.font-size;
-        font-weight: root.primary ? 600 : 500;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    content := HorizontalLayout {
+        alignment: center;
+        spacing: 8px;
+        if root.icon != "": VerticalLayout {
+            alignment: center;
+            Path {
+                width: 17px;
+                height: 17px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                commands: root.icon;
+                stroke: root.primary ? white : Theme.text;
+                stroke-width: 1.6px;
+                fill: transparent;
+            }
+        }
+        Text {
+            text: root.text;
+            color: root.primary ? white : Theme.text;
+            font-size: root.font-size;
+            font-weight: root.primary ? 600 : 500;
+            vertical-alignment: center;
+        }
     }
     ta := TouchArea {
         enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Square button showing only an icon. What it does is explained in the status
+// bar while the pointer is over it.
+component IconBtn inherits Rectangle {
+    in property <string> icon;
+    in property <bool> danger;         // turns red on hover (delete)
+    in property <bool> flat;           // no background until hovered (header)
+    in property <bool> active;         // switched on (pin)
+    in property <bool> shown: true;
+    in property <length> size: 32px;
+    out property <bool> hovered: ta.has-hover;
+    callback clicked;
+
+    width: root.shown ? root.size : 0px;
+    height: root.size;
+    visible: root.shown;
+    border-radius: 9px;
+    background: ta.has-hover
+        ? (root.danger ? (Theme.dark ? #4a2226 : #fde8e8) : Theme.soft-hover)
+        : (root.active ? Theme.accent-soft : (root.flat ? transparent : Theme.soft));
+    animate background { duration: 120ms; }
+
+    Path {
+        width: 18px;
+        height: 18px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: root.icon;
+        stroke: (root.danger && ta.has-hover) ? Theme.err : (root.active ? Theme.accent : Theme.text);
+        stroke-width: 1.5px;
+        fill: transparent;
+    }
+    ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
@@ -63,27 +136,27 @@ component WinBtn inherits Rectangle {
     callback clicked;
     property <brush> ink: (root.kind == 2 && ta.has-hover) ? white : Theme.text;
 
-    width: 46px;
+    width: 36px;
     background: ta.has-hover ? (root.kind == 2 ? #e5484d : Theme.soft-hover) : transparent;
     animate background { duration: 100ms; }
 
     if root.kind == 0: Rectangle {
-        width: 10px;
+        width: 9px;
         height: 1px;
         background: root.ink;
     }
     if root.kind == 1: Rectangle {
-        width: 10px;
-        height: 10px;
+        width: 8px;
+        height: 8px;
         border-width: 1px;
         border-color: root.ink;
     }
     if root.kind == 2: Path {
-        width: 10px;
-        height: 10px;
+        width: 8px;
+        height: 8px;
         commands: "M 0 0 L 10 10 M 10 0 L 0 10";
         stroke: root.ink;
-        stroke-width: 1.2px;
+        stroke-width: 1.1px;
     }
     ta := TouchArea {
         clicked => { root.clicked(); }
@@ -101,48 +174,25 @@ component ResizeGrip inherits TouchArea {
     }
 }
 
-// Small square button showing a drawn icon (24x24 path) instead of words.
-component IconBtn inherits Rectangle {
-    in property <string> icon;
-    in property <bool> danger;
-    in property <bool> shown: true;
-    out property <bool> hovered: ta.has-hover;
-    callback clicked;
-
-    width: root.shown ? 32px : 0px;
-    height: 32px;
-    visible: root.shown;
-    border-radius: 9px;
-    background: ta.has-hover
-        ? (root.danger ? (Theme.dark ? #4a2226 : #fde8e8) : Theme.soft-hover)
-        : Theme.soft;
-    animate background { duration: 120ms; }
-
-    Path {
-        width: 18px;
-        height: 18px;
-        viewbox-width: 24;
-        viewbox-height: 24;
-        commands: root.icon;
-        stroke: (root.danger && ta.has-hover) ? Theme.err : Theme.text;
-        stroke-width: 1.5px;
-        fill: transparent;
-    }
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-}
-
-global Icons {
-    out property <string> bin: "M 4 7 L 20 7 M 9 7 L 9 4.5 L 15 4.5 L 15 7 M 6.5 7 L 7.5 20 L 16.5 20 L 17.5 7 M 10 10.5 L 10 16.5 M 14 10.5 L 14 16.5";
-    out property <string> cross: "M 6.5 6.5 L 17.5 17.5 M 17.5 6.5 L 6.5 17.5";
-    out property <string> stop: "M 7.5 7.5 L 16.5 7.5 L 16.5 16.5 L 7.5 16.5 Z";
-}
-
-component Label inherits Text {
+component Caption inherits Text {
     color: Theme.muted;
-    font-size: 12px;
+    font-size: 11px;
+}
+
+component ProgressLine inherits Rectangle {
+    in property <float> value;
+    in property <brush> fill: Theme.accent;
+    height: 5px;
+    border-radius: 2.5px;
+    background: Theme.soft;
+    Rectangle {
+        x: 0;
+        width: parent.width * clamp(root.value, 0, 1);
+        height: parent.height;
+        border-radius: 2.5px;
+        background: root.fill;
+        animate width { duration: 250ms; easing: ease-out; }
+    }
 }
 
 component JobCard inherits Rectangle {
@@ -150,16 +200,14 @@ component JobCard inherits Rectangle {
     callback action;        // cancel while running, otherwise remove from the list
     callback delete-file;   // move the downloaded file(s) to the recycle bin
 
-    height: 68px;
+    height: 64px;
     border-radius: 12px;
     background: Theme.card;
-    border-width: 1px;
-    border-color: Theme.card-border;
 
     HorizontalLayout {
         padding-left: 14px;
-        padding-right: 8px;
-        spacing: 8px;
+        padding-right: 10px;
+        spacing: 10px;
         VerticalLayout {
             horizontal-stretch: 1;
             alignment: center;
@@ -171,19 +219,9 @@ component JobCard inherits Rectangle {
                 font-weight: 600;
                 overflow: elide;
             }
-            Rectangle {
-                height: 5px;
-                border-radius: 2.5px;
-                background: Theme.soft;
-                Rectangle {
-                    x: 0;
-                    width: parent.width * clamp(root.job.progress, 0, 1);
-                    height: parent.height;
-                    border-radius: 2.5px;
-                    background: root.job.failed ? Theme.err
-                        : (root.job.active ? Theme.accent : Theme.ok);
-                    animate width { duration: 250ms; easing: ease-out; }
-                }
+            ProgressLine {
+                value: root.job.progress;
+                fill: root.job.failed ? Theme.err : (root.job.active ? Theme.accent : Theme.ok);
             }
             Text {
                 // While the pointer is over an icon, say what that icon does.
@@ -198,7 +236,6 @@ component JobCard inherits Rectangle {
         HorizontalLayout {
             horizontal-stretch: 0;
             spacing: 6px;
-            padding-right: 6px;
             VerticalLayout {
                 alignment: center;
                 del := IconBtn {
@@ -221,16 +258,27 @@ component JobCard inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: "YT Downloader";
-    preferred-width: 540px;
-    preferred-height: 680px;
-    min-width: root.mini ? 340px : 420px;
-    min-height: root.mini ? 130px : 460px;
+    preferred-width: 440px;
+    preferred-height: 500px;
+    min-width: root.mini ? 320px : 360px;
+    min-height: root.mini ? 110px : 300px;
     background: Theme.bg;
     always-on-top: root.on-top || root.mini;
     icon: @image-url("../assets/icon.png");
     // The app draws its own header and window buttons. On macOS the system's
     // own buttons are kept and simply sit on top of the header.
     no-frame: root.custom-frame;
+
+    in-out property <string> url;
+    in property <[string]> qualities;
+    in-out property <int> quality-index;
+    in property <[string]> browsers;
+    in-out property <int> browser-index;
+    in property <string> save-dir;
+    in-out property <bool> on-top;
+    in property <string> status: "Starting…";
+    in property <bool> status-ok: true;
+    in property <[Job]> jobs;
 
     // "Grab from browser" exists on Windows and macOS only.
     in property <bool> grab-supported;
@@ -241,6 +289,10 @@ export component AppWindow inherits Window {
     in property <string> mini-status: "Ready";
     in property <float> mini-progress;
     callback toggle-mini();
+
+    // Quality, sign-in and save folder live behind the settings icon.
+    in-out property <bool> show-settings;
+    in property <string> version-text;   // shown inside settings, not in the status bar
 
     // New-version reminder (empty text = hidden).
     in property <string> update-text;
@@ -260,20 +312,7 @@ export component AppWindow inherits Window {
     callback toggle-maximize();
     callback close-window();
 
-    in-out property <string> url;
-    in property <[string]> qualities;
-    in-out property <int> quality-index;
-    in property <[string]> browsers;
-    in-out property <int> browser-index;
-    in property <string> save-dir;
-    in-out property <bool> on-top;
-    in property <string> status: "Starting…";
-    in property <bool> status-ok: true;
-    in property <[Job]> jobs;
-    in property <string> log;
-    in-out property <bool> show-log;
-
-    // Modal question (playlist / channel).
+    // Modal question (playlist / channel / delete).
     in property <bool> dialog-visible;
     in property <string> dialog-title;
     in property <string> dialog-text;
@@ -289,366 +328,369 @@ export component AppWindow inherits Window {
     callback settings-changed();
     callback dialog-result(int);   // 0 = cancel, 1 = primary, 2 = secondary
 
+    // What the two header icons do, shown in the status bar while hovered.
+    property <string> header-hint: pin.hovered ? "Keep this window above other windows"
+        : mini-btn.hovered ? (root.mini ? "Back to the full window" : "Mini mode: a small strip that stays on top")
+        : "";
+
     VerticalLayout {
-      padding: 0px;
-      spacing: 0px;
+        padding: 0px;
+        spacing: 0px;
 
-      // Title bar: app icon and name, drag area, window buttons.
-      Rectangle {
-        height: 40px;
-        TouchArea {
-            pointer-event(e) => {
-                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                    root.start-drag();
-                }
-            }
-            double-clicked => { root.toggle-maximize(); }
-        }
-        HorizontalLayout {
-            padding-left: root.mac-titlebar ? 80px : 14px;
-            spacing: 9px;
-            VerticalLayout {
-                alignment: center;
-                Image {
-                    source: @image-url("../assets/icon.png");
-                    width: 20px;
-                    height: 20px;
-                }
-            }
-            Text {
-                text: "YT Downloader";
-                color: Theme.text;
-                font-size: 13px;
-                font-weight: 600;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-            }
-            VerticalLayout {
-                alignment: center;
-                padding-right: 6px;
-                Btn {
-                    text: root.mini ? "Full view" : "Mini";
-                    font-size: 11px;
-                    height: 24px;
-                    clicked => { root.toggle-mini(); }
-                }
-            }
-            if root.custom-frame: WinBtn { kind: 0; clicked => { root.minimize(); } }
-            if root.custom-frame: WinBtn { kind: 1; clicked => { root.toggle-maximize(); } }
-            if root.custom-frame: WinBtn { kind: 2; clicked => { root.close-window(); } }
-        }
-      }
-
-      if root.mini: VerticalLayout {
-        padding: 14px;
-        padding-top: 4px;
-        spacing: 9px;
-        // Mini mode is just "Grab from browser". Where that isn't available
-        // (Linux), a paste box stands in so the mode is still usable.
-        if root.grab-supported: Btn {
-            text: "Grab from browser";
-            primary: true;
-            height: 40px;
-            font-size: 14px;
-            clicked => { root.grab(); }
-        }
-        if !root.grab-supported: HorizontalLayout {
-            spacing: 8px;
-            mini-input := LineEdit {
-                horizontal-stretch: 1;
-                height: 34px;
-                placeholder-text: "Paste a video link";
-                text <=> root.url;
-                accepted => { root.download(); }
-            }
-            Btn {
-                text: "Paste & download";
-                primary: true;
-                clicked => {
-                    mini-input.focus();
-                    mini-input.select-all();
-                    mini-input.paste();
-                    root.download();
-                }
-            }
-        }
+        // Header: app icon and name, drag area, pin, mini mode, window buttons.
         Rectangle {
-            height: 5px;
-            border-radius: 2.5px;
-            background: Theme.soft;
-            Rectangle {
-                x: 0;
-                width: parent.width * clamp(root.mini-progress, 0, 1);
-                height: parent.height;
-                border-radius: 2.5px;
-                background: Theme.accent;
-                animate width { duration: 250ms; easing: ease-out; }
+            height: 34px;
+            TouchArea {
+                pointer-event(e) => {
+                    if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                        root.start-drag();
+                    }
+                }
+                double-clicked => { root.toggle-maximize(); }
             }
-        }
-        Text {
-            text: root.mini-status;
-            color: Theme.muted;
-            font-size: 11px;
-            overflow: elide;
-        }
-      }
-
-      if !root.mini: VerticalLayout {
-        padding: 18px;
-        padding-top: 8px;
-        spacing: 14px;
-
-        if root.update-text != "": Rectangle {
-            border-radius: 12px;
-            background: Theme.dark ? #2a2550 : #ecebff;
             HorizontalLayout {
-                padding: 10px;
-                padding-left: 14px;
-                spacing: 8px;
+                padding-left: root.mac-titlebar ? 80px : 14px;
+                padding-right: root.custom-frame ? 0px : 10px;
+                spacing: 4px;
+                VerticalLayout {
+                    alignment: center;
+                    padding-right: 5px;
+                    Image {
+                        source: @image-url("../assets/icon.png");
+                        width: 18px;
+                        height: 18px;
+                    }
+                }
                 Text {
-                    text: root.update-text;
+                    text: "YT Downloader";
                     color: Theme.text;
-                    font-size: 12px;
-                    wrap: word-wrap;
+                    font-size: 13px;
+                    font-weight: 600;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
                 }
-                if root.update-button != "": VerticalLayout {
+                VerticalLayout {
                     alignment: center;
-                    Btn {
-                        text: root.update-button;
-                        primary: true;
-                        font-size: 12px;
-                        height: 28px;
-                        clicked => { root.update-clicked(); }
+                    pin := IconBtn {
+                        icon: Icons.pin;
+                        flat: true;
+                        size: 26px;
+                        active: root.on-top || root.mini;
+                        clicked => {
+                            root.on-top = !root.on-top;
+                            root.settings-changed();
+                        }
                     }
                 }
-                if root.update-button != "" && !root.update-done: VerticalLayout {
+                VerticalLayout {
                     alignment: center;
-                    Btn {
-                        text: "Later";
-                        font-size: 12px;
-                        height: 28px;
-                        clicked => { root.update-dismissed(); }
+                    padding-right: 6px;
+                    mini-btn := IconBtn {
+                        icon: root.mini ? Icons.expand : Icons.shrink;
+                        flat: true;
+                        size: 26px;
+                        clicked => { root.toggle-mini(); }
                     }
                 }
+                if root.custom-frame: WinBtn { kind: 0; clicked => { root.minimize(); } }
+                if root.custom-frame: WinBtn { kind: 1; clicked => { root.toggle-maximize(); } }
+                if root.custom-frame: WinBtn { kind: 2; clicked => { root.close-window(); } }
             }
         }
 
-        // Status line and always-on-top switch
-        HorizontalLayout {
-            spacing: 10px;
-            Text {
-                text: root.status;
-                color: root.status-ok ? Theme.muted : Theme.err;
-                font-size: 12px;
-                vertical-alignment: center;
-                overflow: elide;
-                horizontal-stretch: 1;
+        // ---- Mini mode ----
+        if root.mini: VerticalLayout {
+            padding: 14px;
+            padding-top: 4px;
+            spacing: 9px;
+            // Mini mode is just "Grab from browser". Where that isn't available
+            // (Linux), a paste box stands in so the mode is still usable.
+            if root.grab-supported: Btn {
+                text: "Grab from browser";
+                icon: Icons.browser;
+                primary: true;
+                height: 40px;
+                font-size: 14px;
+                clicked => { root.grab(); }
             }
-            HorizontalLayout {
-                alignment: end;
+            if !root.grab-supported: HorizontalLayout {
                 spacing: 8px;
-                VerticalLayout {
-                    alignment: center;
-                    Label { text: "Always on top"; }
+                mini-input := LineEdit {
+                    horizontal-stretch: 1;
+                    height: 34px;
+                    placeholder-text: "Paste a video link";
+                    text <=> root.url;
+                    accepted => { root.download(); }
                 }
-                VerticalLayout {
-                    alignment: center;
-                    Switch {
-                        checked <=> root.on-top;
-                        toggled => { root.settings-changed(); }
+                Btn {
+                    text: "Paste & download";
+                    primary: true;
+                    clicked => {
+                        mini-input.focus();
+                        mini-input.select-all();
+                        mini-input.paste();
+                        root.download();
                     }
                 }
             }
+            ProgressLine { value: root.mini-progress; }
+            Text {
+                text: root.header-hint != "" ? root.header-hint : root.mini-status;
+                color: Theme.muted;
+                font-size: 11px;
+                overflow: elide;
+            }
         }
 
-        // Input card
-        Rectangle {
-            border-radius: 14px;
-            background: Theme.card;
-            border-width: 1px;
-            border-color: Theme.card-border;
+        // ---- Full window ----
+        if !root.mini: VerticalLayout {
+            padding: 16px;
+            padding-top: 6px;
+            padding-bottom: 0px;
+            spacing: 12px;
 
+            if root.update-text != "": Rectangle {
+                border-radius: 12px;
+                background: Theme.accent-soft;
+                HorizontalLayout {
+                    padding: 10px;
+                    padding-left: 14px;
+                    spacing: 8px;
+                    Text {
+                        text: root.update-text;
+                        color: Theme.text;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    if root.update-button != "": VerticalLayout {
+                        alignment: center;
+                        Btn {
+                            text: root.update-button;
+                            primary: true;
+                            font-size: 12px;
+                            height: 28px;
+                            clicked => { root.update-clicked(); }
+                        }
+                    }
+                    if root.update-button != "" && !root.update-done: VerticalLayout {
+                        alignment: center;
+                        Btn {
+                            text: "Later";
+                            font-size: 12px;
+                            height: 28px;
+                            clicked => { root.update-dismissed(); }
+                        }
+                    }
+                }
+            }
+
+            // Link, with the settings panel sliding open underneath.
             VerticalLayout {
-                padding: 16px;
-                spacing: 12px;
-
+                spacing: 0px;
                 HorizontalLayout {
                     spacing: 8px;
                     url-input := LineEdit {
                         horizontal-stretch: 1;
-                        height: 36px;
-                        placeholder-text: "Paste a video link (YouTube, X, TikTok, Bilibili, Vimeo…)";
+                        height: 38px;
+                        placeholder-text: "Paste a video link";
                         text <=> root.url;
                         accepted => { root.download(); }
                     }
-                    Btn {
-                        text: "Paste";
-                        height: 36px;
+                    paste := IconBtn {
+                        icon: Icons.paste;
+                        size: 38px;
                         clicked => {
                             url-input.focus();
                             url-input.select-all();
                             url-input.paste();
                         }
                     }
-                }
-
-                HorizontalLayout {
-                    spacing: 12px;
-                    VerticalLayout {
-                        spacing: 5px;
-                        Label { text: "Quality"; }
-                        ComboBox {
-                            height: 34px;
-                            model: root.qualities;
-                            current-index <=> root.quality-index;
-                            selected => { root.settings-changed(); }
-                        }
-                    }
-                    VerticalLayout {
-                        spacing: 5px;
-                        Label { text: "Sign-in from browser"; }
-                        ComboBox {
-                            height: 34px;
-                            model: root.browsers;
-                            current-index <=> root.browser-index;
-                            selected => { root.settings-changed(); }
-                        }
+                    gear := IconBtn {
+                        icon: Icons.sliders;
+                        size: 38px;
+                        active: root.show-settings;
+                        clicked => { root.show-settings = !root.show-settings; }
                     }
                 }
-
-                VerticalLayout {
-                    spacing: 5px;
-                    Label { text: "Save to"; }
-                    HorizontalLayout {
-                        spacing: 8px;
+                Rectangle {
+                    height: root.show-settings ? panel.preferred-height : 0px;
+                    visible: self.height > 0;
+                    clip: true;
+                    animate height { duration: 160ms; easing: ease-out; }
+                    panel := VerticalLayout {
+                        padding-top: 10px;
                         Rectangle {
-                            horizontal-stretch: 1;
-                            height: 34px;
-                            border-radius: 9px;
-                            background: Theme.soft;
-                            HorizontalLayout {
-                                padding-left: 12px;
-                                padding-right: 12px;
-                                Text {
-                                    text: root.save-dir;
-                                    color: Theme.text;
-                                    font-size: 13px;
-                                    vertical-alignment: center;
-                                    overflow: elide;
+                            VerticalLayout {
+                                padding: 0px;
+                                spacing: 8px;
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Caption { text: "Quality"; width: 62px; vertical-alignment: center; }
+                                    ComboBox {
+                                        horizontal-stretch: 1;
+                                        height: 32px;
+                                        model: root.qualities;
+                                        current-index <=> root.quality-index;
+                                        selected => { root.settings-changed(); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Caption { text: "Sign in"; width: 62px; vertical-alignment: center; }
+                                    ComboBox {
+                                        horizontal-stretch: 1;
+                                        height: 32px;
+                                        model: root.browsers;
+                                        current-index <=> root.browser-index;
+                                        selected => { root.settings-changed(); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Caption { text: "Save to"; width: 62px; vertical-alignment: center; }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        height: 32px;
+                                        border-radius: 4px;
+                                        background: Theme.card;
+                                        border-width: 1px;
+                                        border-color: Theme.card-border;
+                                        Text {
+                                            x: 10px;
+                                            width: parent.width - 20px;
+                                            text: root.save-dir;
+                                            color: Theme.text;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                    change := IconBtn {
+                                        icon: Icons.folder;
+                                        size: 32px;
+                                        clicked => { root.browse(); }
+                                    }
+                                    open := IconBtn {
+                                        icon: Icons.open;
+                                        size: 32px;
+                                        clicked => { root.open-folder(); }
+                                    }
+                                }
+                                if root.version-text != "": HorizontalLayout {
+                                    spacing: 10px;
+                                    Caption { text: "Version"; width: 62px; }
+                                    Caption { text: root.version-text; horizontal-stretch: 1; overflow: elide; }
                                 }
                             }
                         }
-                        Btn { text: "Change"; clicked => { root.browse(); } }
-                        Btn { text: "Open"; clicked => { root.open-folder(); } }
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    Btn {
-                        text: "Download";
-                        primary: true;
-                        height: 40px;
-                        font-size: 14px;
-                        horizontal-stretch: 1;
-                        clicked => { root.download(); }
-                    }
-                    if root.grab-supported: Btn {
-                        text: "Grab from browser";
-                        height: 40px;
-                        font-size: 14px;
-                        horizontal-stretch: 1;
-                        clicked => { root.grab(); }
                     }
                 }
             }
-        }
 
-        // Downloads header
-        HorizontalLayout {
-            Text {
-                text: "Downloads";
-                color: Theme.text;
-                font-size: 14px;
-                font-weight: 600;
-                vertical-alignment: center;
-            }
+            // Actions
             HorizontalLayout {
-                alignment: end;
                 spacing: 8px;
                 Btn {
-                    text: root.show-log ? "Hide log" : "Show log";
-                    font-size: 12px;
-                    height: 28px;
-                    clicked => { root.show-log = !root.show-log; }
+                    text: "Download";
+                    icon: Icons.download;
+                    primary: true;
+                    height: 42px;
+                    font-size: 14px;
+                    horizontal-stretch: 1;
+                    clicked => { root.download(); }
                 }
-                Btn {
-                    text: "Clear finished";
-                    font-size: 12px;
-                    height: 28px;
+                if root.grab-supported: Btn {
+                    text: "Grab from browser";
+                    icon: Icons.browser;
+                    height: 42px;
+                    font-size: 14px;
+                    horizontal-stretch: 1;
+                    clicked => { root.grab(); }
+                }
+            }
+
+            Rectangle { height: 2px; }
+
+            // Downloads header
+            HorizontalLayout {
+                Text {
+                    text: root.jobs.length > 0 ? "Downloads · " + root.jobs.length : "Downloads";
+                    color: Theme.text;
+                    font-size: 13px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                sweep := IconBtn {
+                    icon: Icons.sweep;
+                    flat: true;
+                    size: 30px;
+                    shown: root.jobs.length > 0;
                     clicked => { root.clear-finished(); }
                 }
             }
-        }
 
-        // Downloads list / empty state
-        Rectangle {
-            vertical-stretch: 1;
-            min-height: 90px;
-            if root.jobs.length == 0: VerticalLayout {
-                alignment: center;
-                spacing: 4px;
-                Text {
-                    text: "No downloads yet";
-                    color: Theme.muted;
-                    font-size: 14px;
-                    font-weight: 600;
-                    horizontal-alignment: center;
-                }
-                Text {
-                    text: "Paste a link above and press Download.";
-                    color: Theme.muted;
-                    font-size: 12px;
-                    horizontal-alignment: center;
-                }
-            }
-            if root.jobs.length > 0: ScrollView {
-                VerticalLayout {
-                    alignment: start;
-                    spacing: 8px;
-                    padding-right: 4px;
-                    for job in root.jobs: JobCard {
-                        job: job;
-                        action => { root.job-action(job.id); }
-                        delete-file => { root.job-delete(job.id); }
-                    }
-                }
-            }
-        }
-
-        // Log
-        if root.show-log: Rectangle {
-            height: 130px;
-            border-radius: 12px;
-            background: Theme.soft;
-            clip: true;
-            ScrollView {
-                content-y: min(0px, self.visible-height - log-text.preferred-height - 20px);
-                VerticalLayout {
-                    padding: 10px;
-                    log-text := Text {
-                        text: root.log;
+            // Downloads list / empty state
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 70px;
+                if root.jobs.length == 0: VerticalLayout {
+                    alignment: center;
+                    spacing: 4px;
+                    Text {
+                        text: "No downloads yet";
                         color: Theme.muted;
-                        font-size: 11px;
-                        wrap: char-wrap;
+                        font-size: 13px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: root.grab-supported
+                            ? "Paste a link, or open a video in your browser and press Grab from browser."
+                            : "Paste a link above and press Download.";
+                        color: Theme.muted;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+                if root.jobs.length > 0: ScrollView {
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: 8px;
+                        padding-right: 4px;
+                        for job in root.jobs: JobCard {
+                            job: job;
+                            action => { root.job-action(job.id); }
+                            delete-file => { root.job-delete(job.id); }
+                        }
                     }
                 }
             }
-        }
-    }
 
+            // Status bar: app status, or what the icon under the pointer does.
+            Rectangle {
+                height: 30px;
+                property <string> hint: root.header-hint != "" ? root.header-hint
+                    : paste.hovered ? "Paste a link from the clipboard"
+                    : gear.hovered ? "Settings: " + root.qualities[root.quality-index] + " · " + root.browsers[root.browser-index]
+                    : change.hovered ? "Choose where downloads are saved"
+                    : open.hovered ? "Open the save folder"
+                    : sweep.hovered ? "Clear finished downloads from the list (keeps the files)"
+                    : "";
+                Text {
+                    x: 2px;
+                    width: parent.width - 4px;
+                    text: parent.hint != "" ? parent.hint : root.status;
+                    color: (parent.hint == "" && !root.status-ok) ? Theme.err : Theme.muted;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
     }
 
     // Thin outline plus resize grips, since there is no system window frame.

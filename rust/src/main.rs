@@ -22,7 +22,6 @@ slint::include_modules!();
 
 const INFO_PREFIX: &str = "YTDL_INFO::";
 const FILE_PREFIX: &str = "YTDL_FILE::";
-const LOG_MAX_CHARS: usize = 20_000;
 
 /// (label, video height or "" for best, audio format or "", MP3 bitrate or "")
 const QUALITIES: &[(&str, &str, &str, &str)] = &[
@@ -152,25 +151,28 @@ fn extract_url(text: &str) -> Option<String> {
     re.find(text.trim()).map(|m| m.as_str().to_string())
 }
 
-fn append_log(ui: &AppWindow, line: &str) {
-    let mut log = ui.get_log().to_string();
-    if log.len() > LOG_MAX_CHARS {
-        let mut cut = log.len() - LOG_MAX_CHARS / 2;
-        while !log.is_char_boundary(cut) {
-            cut += 1;
-        }
-        log = match log[cut..].find('\n') {
-            Some(nl) => log[cut + nl + 1..].to_string(),
-            None => log[cut..].to_string(),
-        };
+/// Detailed output (everything yt-dlp prints) goes to a file in the app's data
+/// folder, for troubleshooting. Problems the user needs to see are shown in the
+/// window itself: on the download's row or in the status bar.
+fn log_line(line: &str) {
+    use std::io::Write;
+    static LOG: std::sync::OnceLock<Mutex<Option<std::fs::File>>> = std::sync::OnceLock::new();
+    let file = LOG.get_or_init(|| {
+        let _ = std::fs::create_dir_all(tools::app_dir());
+        // Start fresh each launch so the file can't grow without limit.
+        Mutex::new(std::fs::File::create(tools::app_dir().join("log.txt")).ok())
+    });
+    if let Some(f) = file.lock().unwrap().as_mut() {
+        let _ = writeln!(f, "{line}");
     }
-    log.push_str(line);
-    log.push('\n');
-    ui.set_log(log.into());
 }
 
-fn log_from_thread(weak: &Weak<AppWindow>, line: String) {
-    let _ = weak.upgrade_in_event_loop(move |ui| append_log(&ui, &line));
+fn append_log(_ui: &AppWindow, line: &str) {
+    log_line(line);
+}
+
+fn log_from_thread(_weak: &Weak<AppWindow>, line: String) {
+    log_line(&line);
 }
 
 fn with_jobs(ui: &AppWindow, f: impl FnOnce(&VecModel<Job>)) {
@@ -526,9 +528,16 @@ fn start_setup(weak: Weak<AppWindow>, shared: Arc<Shared>) {
         } else if tools::find_ffmpeg().is_none() {
             set_status("Ready, but ffmpeg is missing: quality is limited and audio conversion won't work.".into(), false);
         } else {
-            let v = tools::ytdlp_version().unwrap_or_else(|| "unknown".into());
-            set_status(format!("Ready · yt-dlp {v}"), true);
+            // Nothing to report: keep the status bar empty. Version details live in settings.
+            set_status(String::new(), true);
         }
+
+        let version = format!(
+            "yt-dlp {}{}",
+            tools::ytdlp_version().unwrap_or_else(|| "not installed".into()),
+            updates::current_build().map(|b| format!(" · app version {b}")).unwrap_or_default()
+        );
+        let _ = weak.upgrade_in_event_loop(move |ui| ui.set_version_text(version.into()));
 
         let (lock, cv) = &shared.setup_done;
         *lock.lock().unwrap() = true;
@@ -622,9 +631,10 @@ fn main() -> Result<(), slint::PlatformError> {
         .iter()
         .enumerate()
         .map(|(i, b)| match (i, detected_browser) {
-            (1, Some(name)) => format!("Default browser ({name})").into(),
-            (1, None) => "Default browser (not detected)".into(),
-            _ => (*b).into(),
+            (0, _) => "No sign-in".into(),
+            (1, Some(name)) => format!("Sign in: default browser ({name})").into(),
+            (1, None) => "Sign in: default browser (not found)".into(),
+            _ => format!("Sign in: {b}").into(),
         })
         .collect();
     ui.set_browsers(ModelRc::new(VecModel::from(browsers)));
@@ -648,11 +658,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 window.set_maximized(false);
                 *full_size.borrow_mut() = Some(window.size().to_logical(window.scale_factor()));
                 ui.set_mini(true);
-                let height = if ui.get_grab_supported() { 142.0 } else { 150.0 };
-                window.set_size(slint::LogicalSize::new(380.0, height));
+                let height = if ui.get_grab_supported() { 132.0 } else { 126.0 };
+                window.set_size(slint::LogicalSize::new(360.0, height));
             } else {
                 ui.set_mini(false);
-                let size = full_size.borrow_mut().take().unwrap_or(slint::LogicalSize::new(540.0, 680.0));
+                let size = full_size.borrow_mut().take().unwrap_or(slint::LogicalSize::new(440.0, 500.0));
                 window.set_size(size);
             }
         })
@@ -937,7 +947,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let found = browser::grab_url();
                 let _ = weak.upgrade_in_event_loop(move |ui| match found {
                     Some(url) => {
-                        ui.set_status("Got the link from your browser.".into());
+                        ui.set_status("".into());
                         ui.set_url(url.into());
                         ui.invoke_download();
                     }
