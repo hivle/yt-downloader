@@ -297,15 +297,20 @@ fn download_label(text: &str, audio: bool) -> String {
     }
 }
 
-/// The same for what is on the clipboard.
-fn clipboard_label(text: &str) -> String {
+/// The same for what is on the clipboard. `compact` is for when the button
+/// shares its row with Grab from browser and has half the width.
+fn clipboard_label(text: &str, compact: bool) -> String {
     let urls = extract_urls(text);
-    match urls.as_slice() {
-        [] => String::new(),
-        [url] if url_is_youtube_channel(url) => "Channel from clipboard".into(),
-        [url] if url_is_playlist_only(url) => "Playlist from clipboard".into(),
-        [_] => "Download from clipboard".into(),
-        many => format!("{} links from clipboard", many.len()),
+    match (urls.as_slice(), compact) {
+        ([], _) => String::new(),
+        ([url], true) if url_is_youtube_channel(url) => "Clipboard channel".into(),
+        ([url], false) if url_is_youtube_channel(url) => "Download channel from clipboard".into(),
+        ([url], true) if url_is_playlist_only(url) => "Clipboard playlist".into(),
+        ([url], false) if url_is_playlist_only(url) => "Download playlist from clipboard".into(),
+        ([_], true) => "From clipboard".into(),
+        ([_], false) => "Download from clipboard".into(),
+        (many, true) => format!("{} clipboard links", many.len()),
+        (many, false) => format!("Download {} links from clipboard", many.len()),
     }
 }
 
@@ -557,10 +562,13 @@ fn refresh_summary(ui: &AppWindow) {
     let (text, progress) = match active.len() {
         0 if total == 0 => ("Ready".to_string(), 0.0),
         0 => (format!("{total} finished"), 1.0),
+        // While it downloads, the percentage is shown beside this line, so the
+        // title gets the room. Before and after, say what is going on.
+        1 if active[0].progress > 0.0 && active[0].progress < 1.0 => (active[0].title.to_string(), active[0].progress),
         1 => (format!("{} · {}", active[0].status, active[0].title), active[0].progress),
         n => {
             let avg = active.iter().map(|j| j.progress).sum::<f32>() / n as f32;
-            (format!("{n} downloading · {:.0}%", avg * 100.0), avg)
+            (format!("{n} downloading"), avg)
         }
     };
     ui.set_mini_status(text.into());
@@ -1457,7 +1465,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak();
         move |text| {
             if let Some(ui) = weak.upgrade() {
-                let label = clipboard_label(&text);
+                let label = clipboard_label(&text, ui.get_grab_supported());
                 if ui.get_clipboard_label() != label.as_str() {
                     ui.set_clipboard_label(label.into());
                 }
@@ -2108,8 +2116,10 @@ mod tests {
         assert_eq!(download_label("https://www.youtube.com/watch?v=a&list=PL1", false), "Download");
         assert_eq!(download_label("https://www.youtube.com/@someone", false), "Download channel");
         assert_eq!(download_label("https://youtu.be/a https://youtu.be/b", false), "Download 2 links");
-        assert_eq!(clipboard_label("nothing"), "");
-        assert_eq!(clipboard_label("https://www.youtube.com/playlist?list=PL1"), "Playlist from clipboard");
+        assert_eq!(clipboard_label("nothing", true), "");
+        assert_eq!(clipboard_label("https://youtu.be/a", false), "Download from clipboard");
+        assert_eq!(clipboard_label("https://youtu.be/a", true), "From clipboard");
+        assert_eq!(clipboard_label("https://www.youtube.com/playlist?list=PL1", true), "Clipboard playlist");
         assert_eq!(
             small_thumbnail("https://i.ytimg.com/vi_webp/abc-_123XYZ/maxresdefault.webp"),
             "https://i.ytimg.com/vi/abc-_123XYZ/mqdefault.jpg"

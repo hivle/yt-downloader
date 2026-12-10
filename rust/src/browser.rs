@@ -18,15 +18,63 @@ pub fn grab_url() -> Option<String> {
     })
 }
 
-/// Whether an address is a specific page worth grabbing, as opposed to a blank
-/// tab or a site's front page. It can't tell whether the page has a video.
+/// Video pages of well-known sites, as (site, what the path must contain; an
+/// empty string means any page on that site). Only used to decide whether the
+/// Grab button lights up: pressing Grab works on any page, lit or not.
+const VIDEO_PAGES: &[(&str, &[&str])] = &[
+    ("youtu.be", &[""]),
+    ("youtube.com", &["watch", "shorts/", "live/", "playlist", "embed/", "clip/", "@", "channel/"]),
+    ("vimeo.com", &["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]),
+    ("twitch.tv", &[""]),
+    ("tiktok.com", &["/video/"]),
+    ("vm.tiktok.com", &[""]),
+    ("twitter.com", &["/status/"]),
+    ("x.com", &["/status/"]),
+    ("bilibili.com", &["video/", "bangumi/play/"]),
+    ("b23.tv", &[""]),
+    ("dailymotion.com", &["video/"]),
+    ("dai.ly", &[""]),
+    ("facebook.com", &["watch", "/videos/", "reel/"]),
+    ("fb.watch", &[""]),
+    ("instagram.com", &["reel/", "reels/", "p/", "tv/"]),
+    ("reddit.com", &["/comments/"]),
+    ("v.redd.it", &[""]),
+    ("soundcloud.com", &["/"]),
+    ("nicovideo.jp", &["watch/"]),
+    ("rumble.com", &["v"]),
+    ("odysee.com", &["@"]),
+    ("bitchute.com", &["video/"]),
+    ("ted.com", &["talks/"]),
+    ("streamable.com", &[""]),
+    ("douyin.com", &["video/"]),
+    ("ixigua.com", &[""]),
+    ("youku.com", &["v_show/"]),
+    ("iqiyi.com", &["v_"]),
+    ("v.qq.com", &["x/"]),
+    ("weibo.com", &["tv/", "video/"]),
+];
+
+/// Whether an address looks like a video page the app can download from: a
+/// video page on a well-known site, or a direct link to a media file. This is
+/// judged from the address alone, so nothing is fetched to find out.
 pub fn is_grab_target(url: &str) -> bool {
     let rest = match url.split_once("://") {
         Some(("http" | "https", rest)) => rest,
         _ => return false,
     };
-    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    host.contains('.') && !path.trim_matches('/').is_empty()
+    let rest = rest.to_lowercase();
+    let (host, path) = rest.split_once('/').unwrap_or((&rest, ""));
+    let path = path.trim_matches('/');
+    if path.is_empty() {
+        return false;
+    }
+    let file = path.split(['?', '#']).next().unwrap_or("");
+    if [".mp4", ".webm", ".mkv", ".mov", ".m3u8", ".mp3", ".m4a", ".flac"].iter().any(|e| file.ends_with(e)) {
+        return true;
+    }
+    VIDEO_PAGES.iter().any(|(site, marks)| {
+        (host == *site || host.ends_with(&format!(".{site}"))) && marks.iter().any(|m| path.contains(m))
+    })
 }
 
 #[cfg(test)]
@@ -34,14 +82,25 @@ mod tests {
     use super::is_grab_target;
 
     #[test]
-    fn recognises_pages_but_not_front_pages() {
+    fn lights_up_only_for_video_pages() {
         assert!(is_grab_target("https://www.youtube.com/watch?v=abc"));
+        assert!(is_grab_target("https://www.youtube.com/playlist?list=PL1"));
+        assert!(is_grab_target("https://music.youtube.com/watch?v=abc"));
         assert!(is_grab_target("https://youtu.be/abc"));
         assert!(is_grab_target("https://vimeo.com/12345"));
+        assert!(is_grab_target("https://x.com/someone/status/123"));
+        assert!(is_grab_target("https://www.bilibili.com/video/BV1xx"));
+        assert!(is_grab_target("https://example.com/files/clip.mp4?x=1"));
+        // Front pages, searches and ordinary sites stay dark.
         assert!(!is_grab_target("https://www.youtube.com/"));
         assert!(!is_grab_target("https://www.youtube.com"));
+        assert!(!is_grab_target("https://www.youtube.com/results?search_query=cats"));
+        assert!(!is_grab_target("https://vimeo.com/features"));
+        assert!(!is_grab_target("https://x.com/home"));
+        assert!(!is_grab_target("https://www.google.com/search?q=youtube.com/watch"));
+        assert!(!is_grab_target("https://en.wikipedia.org/wiki/Video"));
+        assert!(!is_grab_target("https://notyoutube.com/watch?v=abc"));
         assert!(!is_grab_target("chrome://newtab/"));
-        assert!(!is_grab_target("https://newtab"));
         assert!(!is_grab_target(""));
     }
 }

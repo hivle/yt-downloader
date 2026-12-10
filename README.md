@@ -134,9 +134,12 @@ Hover over any icon and the bar at the bottom of the window explains it.
   quality makes a second file. Downloading it again at the same quality is
   skipped, because that file already exists.
 - **Grab from browser glows** on Windows when the browser behind the app is
-  on a page it can grab. To do that, the app looks at your browser's address bar
-  every couple of seconds while its window is open. The address is not saved or
-  sent anywhere.
+  on a video page of a well-known site (YouTube, Vimeo, Twitch, TikTok, X,
+  Bilibili and others) or on a direct link to a media file. It judges this from
+  the address alone, so on other sites the button stays dark even where a
+  download would work; pressing it still tries. To do this, the app looks at
+  your browser's address bar every couple of seconds while its window is open.
+  The address is not saved or sent anywhere.
 - **Hiding instead of closing.** On Windows, the minimize button hides the app
   to the system tray; click the tray icon to bring it back, and close still
   quits. On macOS, the red close button hides the app to an icon in the menu

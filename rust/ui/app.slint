@@ -57,19 +57,20 @@ component Btn inherits Rectangle {
     in property <bool> primary;
     in property <bool> lit;   // highlighted: there is something for this button to act on
     in property <bool> enabled: true;
+    in property <bool> fill;   // take the size it is given instead of growing with its words
     in property <length> font-size: 13px;
     callback clicked;
     property <brush> ink: !root.enabled ? Theme.muted
-        : root.primary ? white
-        : (root.lit ? Theme.accent : Theme.text);
+        : (root.primary || root.lit) ? white
+        : Theme.text;
 
     height: 34px;
-    min-width: content.preferred-width + 28px;
+    min-width: root.fill ? 0px : content.preferred-width + 28px;
     horizontal-stretch: 0;
     border-radius: 9px;
     background: !root.enabled ? Theme.soft
-        : root.primary ? (ta.has-hover ? Theme.accent-hover : Theme.accent)
-        : root.lit ? Theme.accent-soft
+        // A lit button looks the same wherever it is: solid, with the glow.
+        : (root.primary || root.lit) ? (ta.has-hover ? Theme.accent-hover : Theme.accent)
         : (ta.has-hover ? Theme.soft-hover : Theme.soft);
     // While lit, the border and the glow around the button breathe between two
     // colours. The animation only runs while a button is lit.
@@ -515,7 +516,9 @@ export component AppWindow inherits Window {
                         icon: Icons.pin;
                         flat: true;
                         size: 26px;
-                        active: root.on-top || root.mini;
+                        // Mini mode always stays on top, so the pin has nothing to offer there.
+                        shown: !root.mini;
+                        active: root.on-top;
                         clicked => {
                             root.on-top = !root.on-top;
                             root.settings-changed();
@@ -576,7 +579,7 @@ export component AppWindow inherits Window {
             if root.grab-supported: Btn {
                 text: "Grab from browser";
                 icon: Icons.browser;
-                primary: root.grab-ready;
+                lit: root.grab-ready;
                 height: 40px;
                 font-size: 14px;
                 clicked => { root.grab(); }
@@ -591,12 +594,29 @@ export component AppWindow inherits Window {
                 font-size: 14px;
                 clicked => { root.download-from-clipboard(); }
             }
-            ProgressLine { value: root.mini-progress; }
-            Text {
-                text: root.header-hint != "" ? root.header-hint : root.mini-status;
-                color: Theme.muted;
-                font-size: 11px;
-                overflow: elide;
+            // One line: what is happening, with the percentage at the right
+            // while something is downloading, and a thin bar underneath.
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.header-hint != "" ? root.header-hint : root.mini-status;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    overflow: elide;
+                }
+                if root.header-hint == "" && root.mini-progress > 0 && root.mini-progress < 1: Text {
+                    horizontal-stretch: 0;
+                    text: round(root.mini-progress * 100) + "%";
+                    color: Theme.accent;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+            }
+            ProgressLine {
+                height: 3px;
+                value: root.mini-progress;
+                fill: root.mini-progress >= 1 ? Theme.ok : Theme.accent;
             }
         }
 
@@ -780,32 +800,44 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // Actions
+            // Actions. The two buttons always split the row in half, whatever
+            // their words are, so neither changes size.
             HorizontalLayout {
                 spacing: 8px;
-                // "Download" for the link box; "Download from clipboard", glowing,
-                // when the box is empty and a link has been copied; grey otherwise.
-                Btn {
-                    text: root.from-clipboard ? root.clipboard-label
-                        : root.box-label != "" ? root.box-label
-                        : root.audio-mode ? "Download audio" : "Download";
-                    icon: root.audio-mode ? Icons.note : Icons.download;
-                    primary: true;
-                    lit: root.from-clipboard;
-                    enabled: root.can-download;
+                Rectangle {
                     height: 42px;
-                    font-size: 14px;
                     horizontal-stretch: 1;
-                    clicked => { root.download-now(); }
+                    min-width: 0px;
+                    preferred-width: 0px;
+                    // "Download" for the link box; glowing with the clipboard's
+                    // words when the box is empty and a link has been copied;
+                    // grey otherwise.
+                    Btn {
+                        text: root.from-clipboard ? root.clipboard-label
+                            : root.box-label != "" ? root.box-label
+                            : root.audio-mode ? "Download audio" : "Download";
+                        icon: root.audio-mode ? Icons.note : Icons.download;
+                        primary: true;
+                        lit: root.from-clipboard;
+                        enabled: root.can-download;
+                        fill: true;
+                        height: 42px;
+                        clicked => { root.download-now(); }
+                    }
                 }
-                if root.grab-supported: Btn {
-                    text: "Grab from browser";
-                    icon: Icons.browser;
-                    lit: root.grab-ready;
+                if root.grab-supported: Rectangle {
                     height: 42px;
-                    font-size: 14px;
                     horizontal-stretch: 1;
-                    clicked => { root.grab(); }
+                    min-width: 0px;
+                    preferred-width: 0px;
+                    Btn {
+                        text: "Grab from browser";
+                        icon: Icons.browser;
+                        lit: root.grab-ready;
+                        fill: true;
+                        height: 42px;
+                        clicked => { root.grab(); }
+                    }
                 }
             }
 
