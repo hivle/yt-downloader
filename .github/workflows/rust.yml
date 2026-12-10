@@ -1,0 +1,205 @@
+name: Build Rust app (preview)
+
+# Builds the cross-platform Rust version for Windows, macOS and Linux, runs a
+# small test download on each, saves a screenshot per system to docs/rust/, and
+# publishes the builds as a pre-release (never as "latest").
+on:
+  push:
+    branches:
+      - claude/youtube-video-downloader-DLaUD
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows
+          - os: ubuntu-22.04
+            name: linux
+          - os: macos-latest
+            name: macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux packages
+        if: matrix.name == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libxkbcommon-x11-0 xvfb imagemagick fonts-noto-cjk
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Build
+        working-directory: rust
+        run: cargo build --release --locked
+
+      - name: Prepare a local test video server
+        shell: bash
+        run: |
+          mkdir -p testsrv out
+          head -c 300000 /dev/urandom > testsrv/fake.mp4
+
+      # ---- Run the app with a test link, screenshot it, check the file arrived ----
+      - name: Test run (Windows)
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Win {
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+            [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT r, int size);
+          }
+          "@
+          [Win]::SetProcessDPIAware() | Out-Null
+          $srv = Start-Process python -ArgumentList "-m","http.server","8765","--bind","127.0.0.1" -WorkingDirectory testsrv -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 2
+          $p = Start-Process -FilePath rust\target\release\yt-downloader.exe -ArgumentList "http://127.0.0.1:8765/fake.mp4" -PassThru
+          Start-Sleep -Seconds 100
+          $p.Refresh()
+          if ($p.HasExited) { throw "App exited early with code $($p.ExitCode)" }
+          $h = $p.MainWindowHandle
+          if ($h -eq [IntPtr]::Zero) { throw "App has no main window" }
+          [Win]::SetForegroundWindow($h) | Out-Null
+          Start-Sleep -Seconds 2
+          $r = New-Object Win+RECT
+          if ([Win]::DwmGetWindowAttribute($h, 9, [ref]$r, 16) -ne 0 -or ($r.R - $r.L) -le 0) {
+            [Win]::GetWindowRect($h, [ref]$r) | Out-Null
+          }
+          $w = $r.R - $r.L; $ht = $r.B - $r.T
+          $bmp = New-Object System.Drawing.Bitmap $w, $ht
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
+          $bmp.Save("$PWD\out\windows.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          $g.Dispose(); $bmp.Dispose()
+          Stop-Process -Id $p.Id -Force
+          Stop-Process -Id $srv.Id -Force
+          Get-ChildItem "$env:LOCALAPPDATA\YtDownloader" | Select-Object Name, Length
+          $files = Get-ChildItem "$env:USERPROFILE\Videos\YouTube" -Filter "fake*" -ErrorAction SilentlyContinue
+          if (-not $files) { throw "Test download did not produce a file" }
+          $files | Select-Object Name, Length
+
+      - name: Test run (Linux)
+        if: matrix.name == 'linux'
+        run: |
+          (cd testsrv && python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 &)
+          sleep 2
+          export SLINT_BACKEND=winit-software
+          xvfb-run -a -s "-screen 0 560x700x24" bash -c '
+            rust/target/release/yt-downloader "http://127.0.0.1:8765/fake.mp4" > app.log 2>&1 &
+            sleep 100
+            import -window root out/linux.png
+          '
+          cat app.log || true
+          ls -la ~/.local/share/YtDownloader
+          ls -la ~/Videos/YouTube/
+          ls ~/Videos/YouTube/fake* > /dev/null
+
+      - name: Test run (macOS)
+        if: matrix.name == 'macos'
+        run: |
+          (cd testsrv && python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 &)
+          sleep 2
+          rust/target/release/yt-downloader "http://127.0.0.1:8765/fake.mp4" > app.log 2>&1 &
+          sleep 100
+          screencapture -x out/macos.png || echo "screencapture failed"
+          cat app.log || true
+          ls -la "$HOME/Library/Application Support/YtDownloader"
+          ls -la ~/Movies/YouTube/
+          ls ~/Movies/YouTube/fake* > /dev/null
+
+      # ---- Package ----
+      - name: Package (Windows)
+        if: always() && matrix.name == 'windows'
+        shell: bash
+        run: cp rust/target/release/yt-downloader.exe out/YtDownloader-rust-windows.exe
+
+      - name: Package (Linux)
+        if: always() && matrix.name == 'linux'
+        run: tar -C rust/target/release -czf out/YtDownloader-rust-linux-x64.tar.gz yt-downloader
+
+      - name: Package (macOS)
+        if: always() && matrix.name == 'macos'
+        run: |
+          APP="YT Downloader.app"
+          mkdir -p "$APP/Contents/MacOS"
+          cp rust/target/release/yt-downloader "$APP/Contents/MacOS/yt-downloader"
+          cat > "$APP/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>YT Downloader</string>
+            <key>CFBundleDisplayName</key><string>YT Downloader</string>
+            <key>CFBundleIdentifier</key><string>io.github.hivle.ytdownloader</string>
+            <key>CFBundleExecutable</key><string>yt-downloader</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>0.1.0</string>
+            <key>CFBundleVersion</key><string>${{ github.run_number }}</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          PLIST
+          codesign --force --deep -s - "$APP"
+          ditto -c -k --keepParent "$APP" out/YtDownloader-rust-macos-arm64.zip
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.name }}
+          path: out/
+
+  publish:
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: collected
+          pattern: out-*
+          merge-multiple: true
+
+      - name: Commit screenshots
+        run: |
+          mkdir -p docs/rust
+          cp collected/*.png docs/rust/ 2>/dev/null || true
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/rust
+          if git diff --cached --quiet; then echo "No screenshot changes."; exit 0; fi
+          git commit -m "Update Rust preview screenshots"
+          git pull --rebase
+          git push
+
+      - name: Publish pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          files=(collected/YtDownloader-rust-*)
+          if [ ${#files[@]} -eq 0 ]; then echo "Nothing to publish."; exit 0; fi
+          gh release create "rust-preview-${{ github.run_number }}" "${files[@]}" \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --prerelease --latest=false \
+            --title "Rust preview ${{ github.run_number }}" \
+            --notes "Preview of the cross-platform Rust version. Not the stable app: for that, use the latest regular release."
