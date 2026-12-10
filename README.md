@@ -72,6 +72,8 @@ say what it is about to do: *Download*, *Download playlist*, *Download
 channel*, *Download 3 links*. To know whether a link has been copied, the app
 looks at the clipboard about once a second while the link bar is empty. It
 only checks for a link; nothing from the clipboard is saved or sent anywhere.
+Once a copied link has been downloaded, the button stops offering it, until you
+copy something else or pick another quality.
 
 Each download gets its own row with the video's picture and a progress bar. Two
 to four run at once and the rest wait their turn. The list is still there the
@@ -102,6 +104,7 @@ Hover over any icon and the bar at the bottom of the window explains it.
 | On a finished download | Triangle | Plays the file |
 | On a finished download | Folder | Shows the file in its folder |
 | Top of the list | Lines with a cross | Clears the list (keeps the files) |
+| On a failed download | Round arrow | Tries it again. Clicking the red message shows the full error |
 | On a finished download | Cross | Removes it from the list. It asks first, with a tick box to also delete the file. That delete is permanent: the file does not go to the recycle bin |
 | On a running download | Square | Cancels it |
 

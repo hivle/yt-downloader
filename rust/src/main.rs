@@ -243,6 +243,11 @@ struct Shared {
     thumbs: Mutex<HashMap<i32, PathBuf>>,
     /// Jobs whose picture is already being fetched.
     thumb_started: Mutex<HashSet<i32>>,
+    /// Failed downloads, kept so they can be retried.
+    failed_requests: Mutex<HashMap<i32, Request>>,
+    /// Links already taken in this session (see `request_key`), so the Download
+    /// button doesn't keep offering a link that is still on the clipboard.
+    taken: Mutex<HashSet<String>>,
     /// Whether to keep checking the browser so the Grab button can light up.
     watch_browser: AtomicBool,
     /// Set while the window is hidden in the tray: no point checking then.
@@ -297,11 +302,10 @@ fn download_label(text: &str, audio: bool) -> String {
     }
 }
 
-/// The same for what is on the clipboard. `compact` is for when the button
+/// The same for links found on the clipboard. `compact` is for when the button
 /// shares its row with Grab from browser and has half the width.
-fn clipboard_label(text: &str, compact: bool) -> String {
-    let urls = extract_urls(text);
-    match (urls.as_slice(), compact) {
+fn clipboard_label(urls: &[String], compact: bool) -> String {
+    match (urls, compact) {
         ([], _) => String::new(),
         ([url], true) if url_is_youtube_channel(url) => "Clipboard channel".into(),
         ([url], false) if url_is_youtube_channel(url) => "Download channel from clipboard".into(),
@@ -379,6 +383,9 @@ struct HistoryEntry {
     failed: bool,
     files: Vec<PathBuf>,
     thumb: Option<PathBuf>,
+    /// The full error text of a failed download.
+    #[serde(default)]
+    detail: String,
 }
 
 const HISTORY_LIMIT: usize = 200;
@@ -403,6 +410,7 @@ fn save_history(ui: &AppWindow, shared: &Shared) {
                 failed: j.failed,
                 files: files.get(&j.id).cloned().unwrap_or_default(),
                 thumb: thumbs.get(&j.id).cloned(),
+                detail: j.detail.to_string(),
             })
             .collect();
     });
@@ -432,12 +440,15 @@ fn load_history(ui: &AppWindow, shared: &Shared) -> i32 {
                 id,
                 title: entry.title.into(),
                 status: entry.status.into(),
-                progress: 1.0,
+                progress: if entry.failed { 0.0 } else { 1.0 },
                 active: false,
                 failed: entry.failed,
                 has_file: !entry.files.is_empty(),
                 has_thumb: image.is_some(),
                 thumb: image.unwrap_or_default(),
+                // The request itself isn't remembered between sessions.
+                can_retry: false,
+                detail: entry.detail.into(),
             });
             shared.files.lock().unwrap().insert(id, entry.files);
         }
@@ -531,6 +542,23 @@ fn log_from_thread(_weak: &Weak<AppWindow>, line: String) {
     log_line(&line);
 }
 
+/// Shows a message in the status bar that clears itself after a few seconds.
+fn flash_status(ui: &AppWindow, text: &str, ok: bool) {
+    ui.set_status(text.into());
+    ui.set_status_ok(ok);
+    let weak = ui.as_weak();
+    let text = text.to_string();
+    slint::Timer::single_shot(Duration::from_secs(if ok { 5 } else { 9 }), move || {
+        if let Some(ui) = weak.upgrade() {
+            // Leave it if something else has been written there since.
+            if ui.get_status() == text.as_str() {
+                ui.set_status("".into());
+                ui.set_status_ok(true);
+            }
+        }
+    });
+}
+
 fn with_jobs(ui: &AppWindow, f: impl FnOnce(&VecModel<Job>)) {
     let model = ui.get_jobs();
     if let Some(vec) = model.as_any().downcast_ref::<VecModel<Job>>() {
@@ -559,9 +587,13 @@ fn refresh_summary(ui: &AppWindow) {
         total = jobs.row_count();
         active = jobs.iter().filter(|j| j.active).collect();
     });
+    let mut failed = 0;
+    with_jobs(ui, |jobs| failed = jobs.iter().filter(|j| !j.active && j.failed).count());
     let (text, progress) = match active.len() {
         0 if total == 0 => ("Ready".to_string(), 0.0),
-        0 => (format!("{total} finished"), 1.0),
+        0 if failed == total => (format!("{failed} failed"), 1.0),
+        0 if failed > 0 => (format!("{} done · {failed} failed", total - failed), 1.0),
+        0 => (format!("{total} done"), 1.0),
         // While it downloads, the percentage is shown beside this line, so the
         // title gets the room. Before and after, say what is going on.
         1 if active[0].progress > 0.0 && active[0].progress < 1.0 => (active[0].title.to_string(), active[0].progress),
@@ -571,6 +603,8 @@ fn refresh_summary(ui: &AppWindow) {
             (format!("{n} downloading"), avg)
         }
     };
+    // Red only once everything has stopped and something went wrong.
+    ui.set_mini_failed(active.is_empty() && failed > 0);
     ui.set_mini_status(text.into());
     ui.set_mini_progress(progress);
 }
@@ -725,6 +759,8 @@ enum Pending {
     PremiumUnavailable { id: i32, req: Request, block: PremiumBlock },
     /// Removing the app and everything it installed.
     Uninstall,
+    /// The full message of a failed download; answering yes retries it.
+    Failed(i32),
     /// A download that failed because the site wants a login; answering yes retries it.
     SignIn { id: i32, req: Request },
 }
@@ -733,6 +769,51 @@ enum Outcome {
     Done,
     Cancelled,
     Failed(String),
+}
+
+/// A yt-dlp error in plain words for the row. The full text stays available
+/// behind the row's message.
+fn friendly_error(raw: &str) -> String {
+    let m = raw.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| m.contains(w));
+    if error_needs_sign_in(raw) {
+        "This video needs you to be signed in".into()
+    } else if has(&["http error 404"]) {
+        "Not found: the link is wrong or the video was removed".into()
+    } else if has(&["video unavailable", "has been removed", "no longer available", "account associated with this video"]) {
+        "This video is unavailable".into()
+    } else if has(&["unsupported url", "no video formats found", "no media found"]) {
+        "No downloadable video was found on this page".into()
+    } else if has(&["is not a valid url"]) {
+        "That isn't a valid link".into()
+    } else if has(&["not available in your country", "geo-restricted", "geo restricted"]) {
+        "This video isn't available in your country".into()
+    } else if has(&["timed out", "name resolution", "getaddrinfo", "connection refused", "network is unreachable", "connection reset", "failed to resolve"]) {
+        "No connection: check your internet, then retry".into()
+    } else if has(&["http error 429", "too many requests"]) {
+        "The site is limiting downloads right now. Try again later".into()
+    } else if has(&["http error 403"]) {
+        "The site refused the download. Try again; restarting the app updates yt-dlp".into()
+    } else if has(&["requested format is not available"]) {
+        "That quality isn't available for this video".into()
+    } else if has(&["live event will begin", "premieres in"]) {
+        "This hasn't started yet".into()
+    } else if has(&["no space left"]) {
+        "The disk is full".into()
+    } else {
+        // Unknown: drop the "ERROR: [site] id:" lead-in and show the rest.
+        let rest = raw.trim_start_matches("ERROR:").trim();
+        let rest = match rest.strip_prefix('[').and_then(|r| r.split_once("] ")) {
+            Some((_, after)) => after.split_once(": ").map(|p| p.1).unwrap_or(after),
+            None => rest,
+        };
+        rest.to_string()
+    }
+}
+
+/// What tells two downloads apart: the same link at another quality is a new one.
+fn request_key(url: &str, req: &Request) -> String {
+    format!("{url}|{}|{}|{}|{}", req.height, req.audio, req.audio_quality, req.premium)
 }
 
 /// Whether a yt-dlp error means "this needs an account": age-restricted,
@@ -763,6 +844,16 @@ fn run_job(weak: Weak<AppWindow>, shared: Arc<Shared>, id: i32, req: Request) {
     shared.cancelled.lock().unwrap().remove(&id);
     let has_file = shared.files.lock().unwrap().get(&id).map(|f| !f.is_empty()).unwrap_or(false);
     let note = shared.notes.lock().unwrap().remove(&id);
+    if !matches!(outcome, Outcome::Done) {
+        // Not downloaded after all: let the Download button offer the link again.
+        shared.taken.lock().unwrap().remove(&request_key(&req.url, &req));
+    }
+    if matches!(outcome, Outcome::Failed(_)) {
+        let mut again = req.clone();
+        again.browser = None;
+        again.premium_name = false;
+        shared.failed_requests.lock().unwrap().insert(id, again);
+    }
     update_job(&weak, id, move |job| {
         job.active = false;
         job.has_file = has_file;
@@ -777,7 +868,9 @@ fn run_job(weak: Weak<AppWindow>, shared: Arc<Shared>, id: i32, req: Request) {
             Outcome::Cancelled => job.status = "Cancelled".into(),
             Outcome::Failed(msg) => {
                 job.failed = true;
-                job.status = msg.into();
+                job.can_retry = true;
+                job.status = friendly_error(&msg).into();
+                job.detail = msg.into();
             }
         }
     });
@@ -1202,6 +1295,8 @@ fn main() -> Result<(), slint::PlatformError> {
         premium_blocked: Mutex::new(HashMap::new()),
         notes: Mutex::new(HashMap::new()),
         needs_sign_in: Mutex::new(HashMap::new()),
+        failed_requests: Mutex::new(HashMap::new()),
+        taken: Mutex::new(HashSet::new()),
         thumbs: Mutex::new(HashMap::new()),
         thumb_started: Mutex::new(HashSet::new()),
         // On macOS, asking a browser for its address shows a permission prompt,
@@ -1353,8 +1448,11 @@ fn main() -> Result<(), slint::PlatformError> {
                     has_file: false,
                     has_thumb: false,
                     thumb: Default::default(),
+                    can_retry: false,
+                    detail: Default::default(),
                 });
             });
+            shared.taken.lock().unwrap().insert(request_key(&req.url, &req));
             ui.set_url("".into());
             refresh_summary(&ui);
             let weak = weak.clone();
@@ -1375,8 +1473,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = weak.upgrade() else { return false };
             let urls = extract_urls(&text);
             if urls.is_empty() {
-                ui.set_status(nothing_found.into());
-                ui.set_status_ok(false);
+                flash_status(&ui, nothing_found, false);
                 return false;
             }
             let q = QUALITIES[selected_quality(&ui)];
@@ -1409,8 +1506,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         channels.len()
                     ));
                 }
-                ui.set_status(status.into());
-                ui.set_status_ok(channels.is_empty());
+                flash_status(&ui, &status, channels.is_empty());
                 return true;
             }
 
@@ -1463,9 +1559,29 @@ fn main() -> Result<(), slint::PlatformError> {
     // can show whether there is a link to take. Only that yes/no is kept.
     ui.on_clipboard_checked({
         let weak = ui.as_weak();
+        let shared = shared.clone();
         move |text| {
             if let Some(ui) = weak.upgrade() {
-                let label = clipboard_label(&text, ui.get_grab_supported());
+                // A link already downloaded at the current quality isn't offered
+                // again just because it is still on the clipboard.
+                let q = QUALITIES[selected_quality(&ui)];
+                let probe = Request {
+                    url: String::new(),
+                    out_dir: String::new(),
+                    height: q.1.into(),
+                    audio: q.2.into(),
+                    audio_quality: q.3.into(),
+                    premium: q.4,
+                    premium_name: false,
+                    playlist: false,
+                    browser: None,
+                    auto_sign_in: false,
+                };
+                let taken = shared.taken.lock().unwrap();
+                let fresh: Vec<String> =
+                    extract_urls(&text).into_iter().filter(|u| !taken.contains(&request_key(u, &probe))).collect();
+                drop(taken);
+                let label = clipboard_label(&fresh, ui.get_grab_supported());
                 if ui.get_clipboard_label() != label.as_str() {
                     ui.set_clipboard_label(label.into());
                 }
@@ -1641,6 +1757,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     req.browser = None;
                     start_job(req);
                 }
+                Some(Pending::Failed(id)) if choice == 1 => ui.invoke_job_retry(id),
                 Some(Pending::Uninstall) if choice == 1 => {
                     shared.cancelled.lock().unwrap().extend(shared.running.lock().unwrap().keys());
                     for pid in shared.running.lock().unwrap().values() {
@@ -1664,8 +1781,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                     }
                     if failed > 0 {
-                        ui.set_status(format!("{failed} file(s) couldn't be deleted — see the log.").into());
-                        ui.set_status_ok(false);
+                        flash_status(&ui, &format!("{failed} file(s) couldn't be deleted — see the log."), false);
                     }
                     with_jobs(&ui, |jobs| {
                         if let Some(row) = (0..jobs.row_count()).find(|&i| jobs.row_data(i).map(|j| j.id) == Some(id)) {
@@ -1756,6 +1872,45 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    // A failed row: its message opens the full text, its arrow tries again.
+    ui.on_job_detail({
+        let weak = ui.as_weak();
+        let pending = pending.clone();
+        let shared = shared.clone();
+        move |id| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut found: Option<Job> = None;
+            with_jobs(&ui, |jobs| found = jobs.iter().find(|j| j.id == id));
+            let Some(job) = found.filter(|j| j.failed) else { return };
+            let can_retry = shared.failed_requests.lock().unwrap().contains_key(&id);
+            *pending.borrow_mut() = Some(Pending::Failed(id));
+            ui.set_dialog_title(job.status.clone());
+            ui.set_dialog_text(
+                if job.detail.is_empty() { "No further details were recorded.".into() } else { job.detail.clone() },
+            );
+            ui.set_dialog_primary(if can_retry { "Try again" } else { "" }.into());
+            ui.set_dialog_secondary("".into());
+            ui.set_dialog_check_label("".into());
+            ui.set_dialog_visible(true);
+        }
+    });
+    ui.on_job_retry({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        let start_job = start_job.clone();
+        move |id| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(req) = shared.failed_requests.lock().unwrap().remove(&id) else { return };
+            with_jobs(&ui, |jobs| {
+                if let Some(row) = (0..jobs.row_count()).find(|&i| jobs.row_data(i).map(|j| j.id) == Some(id)) {
+                    jobs.remove(row);
+                }
+            });
+            drop_thumbnail(&shared, id);
+            start_job(req);
+        }
+    });
+
     // Play a finished download, or show it in its folder.
     let job_file = {
         let weak = ui.as_weak();
@@ -1765,8 +1920,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let found = files.into_iter().find(|f| f.exists());
             if found.is_none() {
                 if let Some(ui) = weak.upgrade() {
-                    ui.set_status("The file isn't there any more: it was moved or deleted.".into());
-                    ui.set_status_ok(false);
+                    flash_status(&ui, "The file isn't there any more: it was moved or deleted.", false);
                 }
             }
             found
@@ -1856,8 +2010,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         ui.invoke_download();
                     }
                     None => {
-                        ui.set_status("Couldn't find an open browser tab. Open the video in your browser, then try again.".into());
-                        ui.set_status_ok(false);
+                        flash_status(&ui, "Couldn't find an open browser tab. Open the video in your browser, then try again.", false);
                     }
                 });
             });
@@ -2116,15 +2269,28 @@ mod tests {
         assert_eq!(download_label("https://www.youtube.com/watch?v=a&list=PL1", false), "Download");
         assert_eq!(download_label("https://www.youtube.com/@someone", false), "Download channel");
         assert_eq!(download_label("https://youtu.be/a https://youtu.be/b", false), "Download 2 links");
-        assert_eq!(clipboard_label("nothing", true), "");
-        assert_eq!(clipboard_label("https://youtu.be/a", false), "Download from clipboard");
-        assert_eq!(clipboard_label("https://youtu.be/a", true), "From clipboard");
-        assert_eq!(clipboard_label("https://www.youtube.com/playlist?list=PL1", true), "Clipboard playlist");
+        let links = |text: &str| extract_urls(text);
+        assert_eq!(clipboard_label(&links("nothing"), true), "");
+        assert_eq!(clipboard_label(&links("https://youtu.be/a"), false), "Download from clipboard");
+        assert_eq!(clipboard_label(&links("https://youtu.be/a"), true), "From clipboard");
+        assert_eq!(clipboard_label(&links("https://www.youtube.com/playlist?list=PL1"), true), "Clipboard playlist");
         assert_eq!(
             small_thumbnail("https://i.ytimg.com/vi_webp/abc-_123XYZ/maxresdefault.webp"),
             "https://i.ytimg.com/vi/abc-_123XYZ/mqdefault.jpg"
         );
         assert_eq!(small_thumbnail("https://example.com/t.jpg"), "https://example.com/t.jpg");
+    }
+
+    #[test]
+    fn errors_are_put_in_plain_words() {
+        use super::friendly_error;
+        assert!(friendly_error("ERROR: [generic] Unable to download webpage: HTTP Error 404: File not found").starts_with("Not found"));
+        assert_eq!(friendly_error("ERROR: [youtube] abc: Video unavailable"), "This video is unavailable");
+        assert!(friendly_error("ERROR: Unsupported URL: https://example.com/").starts_with("No downloadable video"));
+        assert!(friendly_error("ERROR: [youtube] abc: Sign in to confirm your age").contains("signed in"));
+        // Anything unrecognised keeps its own words, without the lead-in.
+        assert_eq!(friendly_error("ERROR: [youtube] abc: Something new happened"), "Something new happened");
+        assert_eq!(friendly_error("yt-dlp stopped unexpectedly: boom"), "yt-dlp stopped unexpectedly: boom");
     }
 
     #[test]
