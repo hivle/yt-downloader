@@ -308,7 +308,9 @@ fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
 
 enum Pending {
     Download(Request),
-    Delete(i32),
+    /// Removing a finished download from the list; a tick box decides whether
+    /// its file is deleted too.
+    Remove(i32),
     /// A download that failed because the site wants a login; answering yes retries it.
     SignIn { id: i32, req: Request },
 }
@@ -874,6 +876,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_dialog_text("Downloading it gets every video on the channel. That can be hundreds of files and many gigabytes.".into());
                 ui.set_dialog_primary("Download the whole channel".into());
                 ui.set_dialog_secondary("".into());
+                ui.set_dialog_check_label("".into());
                 ui.set_dialog_visible(true);
             } else if url_has_playlist(&url) {
                 *pending.borrow_mut() = Some(Pending::Download(req));
@@ -881,6 +884,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_dialog_text("Download every video in the playlist (saved to its own folder), or only this one video?".into());
                 ui.set_dialog_primary("Whole playlist".into());
                 ui.set_dialog_secondary("Just this video".into());
+                ui.set_dialog_check_label("".into());
                 ui.set_dialog_visible(true);
             } else {
                 start_job(req);
@@ -939,31 +943,7 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_dialog_text(text.into());
             ui.set_dialog_primary(primary.into());
             ui.set_dialog_secondary("".into());
-            ui.set_dialog_visible(true);
-        }
-    });
-
-    ui.on_job_delete({
-        let weak = ui.as_weak();
-        let shared = shared.clone();
-        let pending = pending.clone();
-        move |id| {
-            let Some(ui) = weak.upgrade() else { return };
-            let files = shared.files.lock().unwrap().get(&id).cloned().unwrap_or_default();
-            let existing: Vec<&PathBuf> = files.iter().filter(|f| f.exists()).collect();
-            let text = match existing.as_slice() {
-                [] => "The file is no longer in the save folder. This only removes the entry from the list.".to_string(),
-                [one] => format!(
-                    "\"{}\" will be moved to the recycle bin.",
-                    one.file_name().unwrap_or_default().to_string_lossy()
-                ),
-                many => format!("{} files from this download will be moved to the recycle bin.", many.len()),
-            };
-            *pending.borrow_mut() = Some(Pending::Delete(id));
-            ui.set_dialog_title("Delete the downloaded file?".into());
-            ui.set_dialog_text(text.into());
-            ui.set_dialog_primary(if existing.is_empty() { "Remove from list" } else { "Delete file" }.into());
-            ui.set_dialog_secondary("".into());
+            ui.set_dialog_check_label("".into());
             ui.set_dialog_visible(true);
         }
     });
@@ -998,10 +978,11 @@ fn main() -> Result<(), slint::PlatformError> {
                     req.browser = None;
                     start_job(req);
                 }
-                Some(Pending::Delete(id)) if choice == 1 => {
+                Some(Pending::Remove(id)) if choice == 1 => {
                     let files = shared.files.lock().unwrap().remove(&id).unwrap_or_default();
+                    let also_delete = ui.get_dialog_checked();
                     let mut failed = 0;
-                    for file in files.iter().filter(|f| f.exists()) {
+                    for file in files.iter().filter(|f| also_delete && f.exists()) {
                         match trash::delete(file) {
                             Ok(()) => append_log(&ui, &format!("Moved to the recycle bin: {}", file.display())),
                             Err(e) => {
@@ -1026,11 +1007,15 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    // The one button on each row: stop a running download, or remove a finished
+    // one. Removing asks first when there is a file that could be deleted too.
     ui.on_job_action({
         let weak = ui.as_weak();
         let shared = shared.clone();
+        let pending = pending.clone();
         move |id| {
             let Some(ui) = weak.upgrade() else { return };
+            let mut ask_about: Option<String> = None;
             with_jobs(&ui, |jobs| {
                 let Some(row) = (0..jobs.row_count()).find(|&i| jobs.row_data(i).map(|j| j.id) == Some(id)) else { return };
                 let mut job = jobs.row_data(row).unwrap();
@@ -1041,12 +1026,33 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     job.status = "Cancelling…".into();
                     jobs.set_row_data(row, job);
-                } else {
-                    // Only the list entry goes; the file stays where it is.
+                    return;
+                }
+                let files = shared.files.lock().unwrap().get(&id).cloned().unwrap_or_default();
+                let existing = files.iter().filter(|f| f.exists()).count();
+                if existing == 0 {
+                    // Nothing on disk to decide about: just drop the entry.
                     shared.files.lock().unwrap().remove(&id);
                     jobs.remove(row);
+                } else if existing == 1 {
+                    ask_about = Some("Also delete the file (moves it to the recycle bin)".to_string());
+                } else {
+                    ask_about = Some(format!("Also delete its {existing} files (moves them to the recycle bin)"));
                 }
             });
+            if let Some(label) = ask_about {
+                if ui.get_dialog_visible() {
+                    return;
+                }
+                *pending.borrow_mut() = Some(Pending::Remove(id));
+                ui.set_dialog_title("Remove this download from the list?".into());
+                ui.set_dialog_text("".into());
+                ui.set_dialog_check_label(label.into());
+                ui.set_dialog_checked(false);
+                ui.set_dialog_primary("Remove".into());
+                ui.set_dialog_secondary("".into());
+                ui.set_dialog_visible(true);
+            }
             refresh_summary(&ui);
         }
     });

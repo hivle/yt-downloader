@@ -1,4 +1,4 @@
-import { LineEdit, ComboBox, ScrollView, Palette } from "std-widgets.slint";
+import { LineEdit, ComboBox, ScrollView, CheckBox, Palette } from "std-widgets.slint";
 
 export struct Job {
     id: int,
@@ -174,8 +174,7 @@ component ProgressLine inherits Rectangle {
 
 component JobCard inherits Rectangle {
     in property <Job> job;
-    callback action;        // cancel while running, otherwise remove from the list
-    callback delete-file;   // move the downloaded file(s) to the recycle bin
+    callback action;   // stop while running; otherwise remove (asks about the file)
 
     height: 64px;
     border-radius: 12px;
@@ -202,10 +201,9 @@ component JobCard inherits Rectangle {
             }
             Text {
                 // While the pointer is over an icon, say what that icon does.
-                text: del.hovered ? "Delete the file (moves it to the recycle bin)"
-                    : act.hovered ? (root.job.active ? "Cancel this download" : "Remove from this list (keeps the file)")
+                text: act.hovered ? (root.job.active ? "Cancel this download" : "Remove from the list")
                     : root.job.status;
-                color: (root.job.failed && !del.hovered && !act.hovered) ? Theme.err : Theme.muted;
+                color: (root.job.failed && !act.hovered) ? Theme.err : Theme.muted;
                 font-size: 11px;
                 overflow: elide;
             }
@@ -213,15 +211,6 @@ component JobCard inherits Rectangle {
         HorizontalLayout {
             horizontal-stretch: 0;
             spacing: 6px;
-            VerticalLayout {
-                alignment: center;
-                del := IconBtn {
-                    icon: Icons.bin;
-                    danger: true;
-                    shown: !root.job.active && root.job.has-file;
-                    clicked => { root.delete-file(); }
-                }
-            }
             VerticalLayout {
                 alignment: center;
                 act := IconBtn {
@@ -298,12 +287,13 @@ export component AppWindow inherits Window {
     in property <string> dialog-text;
     in property <string> dialog-primary;
     in property <string> dialog-secondary;   // empty = hidden
+    in property <string> dialog-check-label; // empty = no tick box
+    in-out property <bool> dialog-checked;
 
     callback download();
     callback browse();
     callback open-folder();
     callback job-action(int);
-    callback job-delete(int);
     callback sign-in-needed(int);   // a download failed because the site wants a login
     callback clear-finished();
     callback settings-changed();
@@ -662,7 +652,6 @@ export component AppWindow inherits Window {
                         for job in root.jobs: JobCard {
                             job: job;
                             action => { root.job-action(job.id); }
-                            delete-file => { root.job-delete(job.id); }
                         }
                     }
                 }
@@ -752,11 +741,15 @@ export component AppWindow inherits Window {
                     font-size: 16px;
                     font-weight: 700;
                 }
-                Text {
+                if root.dialog-text != "": Text {
                     text: root.dialog-text;
                     color: Theme.muted;
                     font-size: 13px;
                     wrap: word-wrap;
+                }
+                if root.dialog-check-label != "": CheckBox {
+                    text: root.dialog-check-label;
+                    checked <=> root.dialog-checked;
                 }
                 Rectangle { height: 2px; }
                 Btn {

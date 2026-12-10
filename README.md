@@ -71,8 +71,7 @@ Hover over any icon and the bar at the bottom of the window explains it.
 | Top right | Arrows pointing inward | Mini mode: a small strip that stays on top |
 | Next to the link box | Clipboard | Pastes a link |
 | Next to the link box | Sliders | Opens settings |
-| On a finished download | Bin | Moves the downloaded file to the recycle bin (asks first) |
-| On a finished download | Cross | Removes it from the list and keeps the file |
+| On a finished download | Cross | Removes it from the list. It asks first, with a tick box to also move the file to the recycle bin |
 | On a running download | Square | Cancels it |
 
 ### Settings
@@ -93,8 +92,9 @@ Hover over any icon and the bar at the bottom of the window explains it.
   on a page it can grab. To do that, the app looks at your browser's address bar
   every couple of seconds while its window is open. The address is not saved or
   sent anywhere.
-- **Minimize on Windows** hides the app to the system tray. Click the tray icon
-  to bring it back, or right-click it for Quit.
+- **Minimize on Windows** hides the app to the system tray, after a short
+  message saying so. Click the tray icon to bring it back, or right-click it
+  for Quit.
 - **Dragging a link onto the window does not work.** Use paste or Grab from browser.
 - **Grab from browser is not available on Linux.**
 
