@@ -5,7 +5,7 @@ edition = "2021"
 description = "Cross-platform video downloader built on yt-dlp"
 
 [dependencies]
-slint = "1.19"
+slint = { version = "1.19", features = ["unstable-winit-030"] }
 ureq = { version = "2.12", default-features = false, features = ["tls", "native-certs", "gzip"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 tar = "0.4"
@@ -23,6 +23,7 @@ libc = "0.2"
 
 [build-dependencies]
 slint-build = "1.19"
+winresource = "0.1"
 
 [profile.release]
 opt-level = "s"

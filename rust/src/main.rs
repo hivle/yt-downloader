@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use slint::winit_030::{winit, WinitWindowAccessor};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 
 slint::include_modules!();
@@ -482,8 +483,45 @@ fn start_setup(weak: Weak<AppWindow>, shared: Arc<Shared>) {
     });
 }
 
+/// Windows 11 draws frameless windows square and without a shadow unless asked.
+#[cfg(windows)]
+fn round_window_corners(ui: &AppWindow) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, attr: u32, value: *const core::ffi::c_void, size: u32) -> i32;
+    }
+    ui.window().with_winit_window(|w| {
+        if let Ok(handle) = w.window_handle() {
+            if let RawWindowHandle::Win32(h) = handle.as_raw() {
+                let round: u32 = 2; // DWMWCP_ROUND
+                // 33 = DWMWA_WINDOW_CORNER_PREFERENCE; ignored on Windows 10.
+                unsafe {
+                    DwmSetWindowAttribute(h.hwnd.get(), 33, &round as *const u32 as *const _, 4);
+                }
+            }
+        }
+    });
+}
+
 fn main() -> Result<(), slint::PlatformError> {
+    // macOS keeps its own close/minimize/zoom buttons, laid over the app's header.
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::WindowAttributesExtMacOS;
+        let _ = slint::BackendSelector::new()
+            .with_winit_window_attributes_hook(|attrs| {
+                attrs
+                    .with_titlebar_transparent(true)
+                    .with_fullsize_content_view(true)
+                    .with_title_hidden(true)
+            })
+            .select();
+    }
+
     let ui = AppWindow::new()?;
+    ui.set_custom_frame(!cfg!(target_os = "macos"));
+    ui.set_mac_titlebar(cfg!(target_os = "macos"));
     let settings = load_settings();
 
     let max_parallel = std::thread::available_parallelism()
@@ -689,6 +727,68 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     });
+
+    ui.on_start_drag({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.window().with_winit_window(|w| {
+                    let _ = w.drag_window();
+                });
+            }
+        }
+    });
+    ui.on_start_resize({
+        let weak = ui.as_weak();
+        move |dir| {
+            use winit::window::ResizeDirection as D;
+            let direction = match dir {
+                0 => D::North,
+                1 => D::South,
+                2 => D::West,
+                3 => D::East,
+                4 => D::NorthWest,
+                5 => D::NorthEast,
+                6 => D::SouthWest,
+                _ => D::SouthEast,
+            };
+            if let Some(ui) = weak.upgrade() {
+                ui.window().with_winit_window(|w| {
+                    let _ = w.drag_resize_window(direction);
+                });
+            }
+        }
+    });
+    ui.on_minimize({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.window().set_minimized(true);
+            }
+        }
+    });
+    ui.on_toggle_maximize({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                let w = ui.window();
+                w.set_maximized(!w.is_maximized());
+            }
+        }
+    });
+    ui.on_close_window(|| {
+        let _ = slint::quit_event_loop();
+    });
+
+    #[cfg(windows)]
+    {
+        let weak = ui.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(50), move || {
+            if let Some(ui) = weak.upgrade() {
+                round_window_corners(&ui);
+            }
+        });
+    }
 
     start_setup(ui.as_weak(), shared.clone());
 

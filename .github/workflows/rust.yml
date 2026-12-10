@@ -141,7 +141,13 @@ jobs:
         if: always() && matrix.name == 'macos'
         run: |
           APP="YT Downloader.app"
-          mkdir -p "$APP/Contents/MacOS"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          mkdir icon.iconset
+          for s in 16 32 128 256 512; do
+            sips -z $s $s rust/assets/icon-1024.png --out icon.iconset/icon_${s}x${s}.png > /dev/null
+            sips -z $((s*2)) $((s*2)) rust/assets/icon-1024.png --out icon.iconset/icon_${s}x${s}@2x.png > /dev/null
+          done
+          iconutil -c icns icon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
           cp rust/target/release/yt-downloader "$APP/Contents/MacOS/yt-downloader"
           cat > "$APP/Contents/Info.plist" <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
@@ -151,6 +157,7 @@ jobs:
             <key>CFBundleDisplayName</key><string>YT Downloader</string>
             <key>CFBundleIdentifier</key><string>io.github.hivle.ytdownloader</string>
             <key>CFBundleExecutable</key><string>yt-downloader</string>
+            <key>CFBundleIconFile</key><string>AppIcon</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>0.1.0</string>
             <key>CFBundleVersion</key><string>${{ github.run_number }}</string>
