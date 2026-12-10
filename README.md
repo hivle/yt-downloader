@@ -94,6 +94,10 @@ Hover over any icon and the bar at the bottom of the window explains it.
 ### Good to know
 
 - **Playlists and channels.** The app asks before downloading more than one video.
+- **The quality is part of the file name**, for example `Title [id] 1080p.mp4`
+  or `Title [id] 320k.mp3`. Downloading the same video again at a different
+  quality makes a second file. Downloading it again at the same quality is
+  skipped, because that file already exists.
 - **Grab from browser lights up** on Windows when the browser behind the app is
   on a page it can grab. To do that, the app looks at your browser's address bar
   every couple of seconds while its window is open. The address is not saved or

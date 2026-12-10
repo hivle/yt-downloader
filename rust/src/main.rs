@@ -230,13 +230,26 @@ fn refresh_summary(ui: &AppWindow) {
     ui.set_mini_progress(progress);
 }
 
+/// Part of the file name that tells qualities apart, so downloading the same
+/// video again at another quality makes a new file instead of being skipped as
+/// "already downloaded". Video gets its real resolution (" 1080p"), filled in by
+/// yt-dlp and left out when the site doesn't report one; MP3 gets its bitrate.
+fn quality_suffix(req: &Request) -> String {
+    match req.audio.as_str() {
+        "" => "%(height& {}p|)s".to_string(),
+        "mp3" if !req.audio_quality.is_empty() => format!(" {}", req.audio_quality.to_lowercase()),
+        _ => String::new(),
+    }
+}
+
 fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
     let out = PathBuf::from(&req.out_dir);
+    let suffix = quality_suffix(req);
     let template = if req.playlist {
         out.join("%(playlist_title|)s")
-            .join("%(playlist_index)03d - %(title)s [%(id)s].%(ext)s")
+            .join(format!("%(playlist_index)03d - %(title)s [%(id)s]{suffix}.%(ext)s"))
     } else {
-        out.join("%(title)s [%(id)s].%(ext)s")
+        out.join(format!("%(title)s [%(id)s]{suffix}.%(ext)s"))
     };
 
     let format = if req.audio == "m4a" {
@@ -1352,7 +1365,29 @@ fn main() -> Result<(), slint::PlatformError> {
 
 #[cfg(test)]
 mod tests {
-    use super::error_needs_sign_in;
+    use super::{error_needs_sign_in, quality_suffix, Request};
+
+    fn request(audio: &str, audio_quality: &str) -> Request {
+        Request {
+            url: String::new(),
+            out_dir: String::new(),
+            height: "1080".into(),
+            audio: audio.into(),
+            audio_quality: audio_quality.into(),
+            playlist: false,
+            browser: None,
+            auto_sign_in: false,
+        }
+    }
+
+    #[test]
+    fn file_names_differ_by_quality() {
+        assert_eq!(quality_suffix(&request("", "")), "%(height& {}p|)s");
+        assert_eq!(quality_suffix(&request("mp3", "320K")), " 320k");
+        assert_eq!(quality_suffix(&request("mp3", "128K")), " 128k");
+        assert_eq!(quality_suffix(&request("m4a", "")), "");
+        assert_eq!(quality_suffix(&request("best", "")), "");
+    }
 
     #[test]
     fn spots_errors_that_need_a_login() {
