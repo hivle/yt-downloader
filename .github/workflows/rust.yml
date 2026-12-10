@@ -1,8 +1,8 @@
-name: Build Rust app (preview)
+name: Build and release
 
-# Builds the cross-platform Rust version for Windows, macOS and Linux, runs a
-# small test download on each, saves a screenshot per system to docs/rust/, and
-# publishes the builds as a pre-release (never as "latest").
+# Builds the app for Windows, macOS and Linux, runs a small test download on
+# each, saves a screenshot per system to docs/rust/, and publishes the builds
+# as the latest release.
 on:
   push:
     branches:
@@ -75,7 +75,12 @@ jobs:
           "@
           [Win]::SetProcessDPIAware() | Out-Null
           $srv = Start-Process python -ArgumentList "-m","http.server","8765","--bind","127.0.0.1" -WorkingDirectory testsrv -PassThru -WindowStyle Hidden
-          Start-Sleep -Seconds 2
+          # A browser on a page behind the app, so Grab from browser has a target
+          # (and lights up in the screenshot). The app is kept on top of it.
+          New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\YtDownloader" | Out-Null
+          '{"on_top": true}' | Set-Content "$env:LOCALAPPDATA\YtDownloader\settings.json" -Encoding ascii
+          Start-Process msedge -ArgumentList "--no-first-run","--no-default-browser-check","https://example.com/watch?ytd-grab-test"
+          Start-Sleep -Seconds 12
           $p = Start-Process -FilePath rust\target\release\yt-downloader.exe -ArgumentList "http://127.0.0.1:8765/%E5%8C%97%E4%BA%AC%E6%B2%92%E9%8C%A2%E4%BA%86%20Uber%2050%25%20%E6%97%A5%E6%9C%AC%E8%AA%9E%20%ED%95%9C%EA%B5%AD%EC%96%B4.mp4" -PassThru
           Start-Sleep -Seconds 100
           $p.Refresh()
@@ -130,14 +135,11 @@ jobs:
           ls -la ~/Movies/YouTube/
           ls ~/Movies/YouTube/*Uber\ 50*.mp4 > /dev/null
 
-      # Opens Edge on a known page and checks "Grab from browser" can read its address.
+      # Edge is still open on a known page: check "Grab from browser" reads its address.
       - name: Grab-from-browser check (Windows)
         if: matrix.name == 'windows'
-        continue-on-error: true
         shell: pwsh
         run: |
-          Start-Process msedge -ArgumentList "--no-first-run","--no-default-browser-check","https://example.com/?ytd-grab-test"
-          Start-Sleep -Seconds 15
           $p = Start-Process -FilePath rust\target\release\yt-downloader.exe -ArgumentList "--print-browser-url" -RedirectStandardOutput grab.txt -PassThru -Wait
           $got = (Get-Content grab.txt -Raw)
           Write-Host "Grabbed: $got"
@@ -212,12 +214,14 @@ jobs:
           shopt -s nullglob
           files=(collected/YtDownloader-rust-*)
           if [ ${#files[@]} -lt 3 ]; then echo "Not every system built; not publishing."; exit 0; fi
+          # The tag keeps its original "rust-preview-" prefix because installed
+          # copies of the app build their update download link from it.
           gh release create "rust-preview-${{ github.run_number }}" "${files[@]}" \
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
-            --prerelease --latest=false \
-            --title "Rust preview ${{ github.run_number }}" \
-            --notes "Preview of the cross-platform Rust version. Not the stable app: for that, use the latest regular release."
+            --latest \
+            --title "YT Downloader ${{ github.run_number }}" \
+            --notes "Windows, macOS (Apple chip) and Linux builds. See the README for how to install."
           echo "published=true" >> "$GITHUB_OUTPUT"
 
       - name: Commit screenshots and the latest build number

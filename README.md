@@ -1,45 +1,133 @@
 # YT Downloader
 
-A small Windows app for downloading videos from YouTube and the other sites
-[yt-dlp](https://github.com/yt-dlp/yt-dlp) supports.
+A small desktop app for downloading videos and audio from YouTube and the other
+sites [yt-dlp](https://github.com/yt-dlp/yt-dlp) supports. It runs on Windows,
+macOS and Linux.
 
-![YT Downloader main window](docs/screenshot.png)
+| Windows | macOS |
+|---|---|
+| ![YT Downloader on Windows](docs/rust/windows.png) | ![YT Downloader on macOS](docs/rust/macos.png) |
 
-## Download
+## Install
 
-**[Download YtDownloader.exe](https://github.com/hivle/yt-downloader/releases/latest/download/YtDownloader.exe)**
-(Windows 10/11, 64-bit)
+There is no installer. Download the file for your system, then run it. On first
+launch the app downloads yt-dlp and ffmpeg by itself, so it needs an internet
+connection.
 
-There is nothing to install. Double-click the exe. On first launch it downloads
-yt-dlp and ffmpeg by itself, and it keeps yt-dlp up to date afterwards.
+### Windows (10 or 11, 64-bit)
 
-Windows may show a "Windows protected your PC" box because the exe is not
-code-signed. Choose **More info → Run anyway**.
+1. Download **[YtDownloader-rust-windows.exe](https://github.com/hivle/yt-downloader/releases/latest/download/YtDownloader-rust-windows.exe)**.
+2. Put it wherever you like (for example your Desktop) and double-click it.
+3. Windows may show a blue **"Windows protected your PC"** box, because the app
+   is not code-signed. Click **More info**, then **Run anyway**.
 
-## Features
+To keep it handy, right-click the exe and choose **Pin to taskbar**.
 
-- **Paste, drop or grab a link.** Paste a URL, drag a link onto the window, or
-  click **Grab from browser** to take the address of the browser tab behind the app.
-- **Several downloads at once**, each with its own progress bar and Cancel button.
-  Extra downloads wait in a queue.
+### macOS (Apple-chip Macs: M1 and newer)
+
+1. Download **[YtDownloader-rust-macos-arm64.zip](https://github.com/hivle/yt-downloader/releases/latest/download/YtDownloader-rust-macos-arm64.zip)**.
+2. Double-click the zip to unpack it, then drag **YT Downloader** into your
+   **Applications** folder.
+3. Open it. macOS will refuse the first time, because the app is not signed with
+   an Apple developer account.
+4. Open **System Settings → Privacy & Security**, scroll down to the message
+   about YT Downloader, and click **Open Anyway**. You only do this once.
+
+The first time you press **Grab from browser**, macOS asks whether the app may
+control your browser. Allow it, or that button can't read the page address.
+
+Intel Macs don't have a ready-made download yet. See *Build it yourself* below.
+
+### Linux (64-bit, x86)
+
+1. Download **[YtDownloader-rust-linux-x64.tar.gz](https://github.com/hivle/yt-downloader/releases/latest/download/YtDownloader-rust-linux-x64.tar.gz)**.
+2. Unpack and run it:
+
+   ```sh
+   tar -xzf YtDownloader-rust-linux-x64.tar.gz
+   ./yt-downloader
+   ```
+
+If your system already has `ffmpeg` installed, the app uses that copy and
+skips its own download.
+
+## Using it
+
+1. **Give it a link.** Paste a video link into the box (the clipboard icon
+   pastes for you), or on Windows and macOS open the video in your browser and
+   press **Grab from browser**.
+2. **Press Download.** Each download gets its own progress bar. Two to four run
+   at once and the rest wait their turn.
+3. **Find the file.** Open settings (the sliders icon) and press the arrow icon
+   next to the save folder.
+
+### What the icons do
+
+Hover over any icon and the bar at the bottom of the window explains it.
+
+| Where | Icon | What it does |
+|---|---|---|
+| Top right | Pin | Keeps the window above other windows |
+| Top right | Arrows pointing inward | Mini mode: a small strip that stays on top |
+| Next to the link box | Clipboard | Pastes a link |
+| Next to the link box | Sliders | Opens settings |
+| On a finished download | Bin | Moves the downloaded file to the recycle bin (asks first) |
+| On a finished download | Cross | Removes it from the list and keeps the file |
+| On a running download | Square | Cancels it |
+
+### Settings
+
+- **Quality.** Video from 360p up to the best available, or audio only: best
+  original quality, M4A, or MP3 at 320, 192 or 128 kbps.
+- **Sign in.** Pick a browser you are signed in to (or *default browser*) and
+  the app uses that login for age-restricted or private videos.
+- **Save to.** The folder downloads go to. The folder icon changes it.
+
+### Good to know
+
 - **Playlists and channels.** The app asks before downloading more than one video.
-- **Quality choice** from 360p up to the best available, plus audio-only M4A or MP3.
-- **Sign-in for restricted videos.** Pick the browser you are signed in to and the
-  app uses that login for age-restricted or private videos.
-- **Mini mode.** A small always-on-top strip with just the grab button and progress.
+- **Grab from browser lights up** on Windows when the browser behind the app is
+  on a page it can grab. To do that, the app looks at your browser's address bar
+  every couple of seconds while its window is open. The address is not saved or
+  sent anywhere.
+- **Minimize on Windows** hides the app to the system tray. Click the tray icon
+  to bring it back, or right-click it for Quit.
+- **Dragging a link onto the window does not work.** Use paste or Grab from browser.
+- **Grab from browser is not available on Linux.**
+
+## Updates
+
+- **The app** tells you when a newer version exists and never installs one by
+  itself. On Windows and Linux, pressing **Update now** installs it and offers a
+  restart. On macOS the button opens the download page.
+- **yt-dlp** updates itself automatically (checked once a day), because
+  downloads stop working when it falls behind.
 
 ## Where things are stored
 
-| What | Where |
-|---|---|
-| Downloaded videos | `Videos\YouTube` in your user folder (changeable in the app) |
-| yt-dlp and ffmpeg | `%LOCALAPPDATA%\YtDownloader` |
+| | Windows | macOS | Linux |
+|---|---|---|---|
+| Downloads (default) | `Videos\YouTube` | `~/Movies/YouTube` | `~/Videos/YouTube` |
+| yt-dlp, ffmpeg, settings, log | `%LOCALAPPDATA%\YtDownloader` | `~/Library/Application Support/YtDownloader` | `~/.local/share/YtDownloader` |
 
-## Building it yourself
+To remove the app completely, delete the app file and that second folder.
 
-Every push builds the exe on GitHub and publishes it under
-[Releases](https://github.com/hivle/yt-downloader/releases), so you don't need to
-build locally. If you want to, install the .NET 8 SDK and run `publish.bat`; the
-exe ends up in `dist\`.
+## Build it yourself
+
+Every push builds the app for all three systems on GitHub and publishes it under
+[Releases](https://github.com/hivle/yt-downloader/releases), so you normally
+don't need to. To build locally, install [Rust](https://rustup.rs) and run:
+
+```sh
+cd rust
+cargo build --release
+```
+
+The program is then at `rust/target/release/yt-downloader`. On Linux, install
+the font development package first (`libfontconfig1-dev` on Debian and Ubuntu).
+
+The app is written in Rust with the [Slint](https://slint.dev) toolkit. The
+original Windows-only C# version is no longer in the tree; it remains in the
+git history, last present at commit `1e6dee5`.
 
 Please only download videos you have the right to download.

@@ -18,6 +18,34 @@ pub fn grab_url() -> Option<String> {
     })
 }
 
+/// Whether an address is a specific page worth grabbing, as opposed to a blank
+/// tab or a site's front page. It can't tell whether the page has a video.
+pub fn is_grab_target(url: &str) -> bool {
+    let rest = match url.split_once("://") {
+        Some(("http" | "https", rest)) => rest,
+        _ => return false,
+    };
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    host.contains('.') && !path.trim_matches('/').is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_grab_target;
+
+    #[test]
+    fn recognises_pages_but_not_front_pages() {
+        assert!(is_grab_target("https://www.youtube.com/watch?v=abc"));
+        assert!(is_grab_target("https://youtu.be/abc"));
+        assert!(is_grab_target("https://vimeo.com/12345"));
+        assert!(!is_grab_target("https://www.youtube.com/"));
+        assert!(!is_grab_target("https://www.youtube.com"));
+        assert!(!is_grab_target("chrome://newtab/"));
+        assert!(!is_grab_target("https://newtab"));
+        assert!(!is_grab_target(""));
+    }
+}
+
 #[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
     pub fn grab() -> Option<String> {

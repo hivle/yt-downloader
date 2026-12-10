@@ -50,9 +50,11 @@ component Btn inherits Rectangle {
     in property <string> text;
     in property <string> icon;
     in property <bool> primary;
+    in property <bool> lit;   // highlighted: there is something for this button to act on
     in property <bool> enabled: true;
     in property <length> font-size: 13px;
     callback clicked;
+    property <brush> ink: root.primary ? white : (root.lit ? Theme.accent : Theme.text);
 
     height: 34px;
     min-width: content.preferred-width + 28px;
@@ -61,8 +63,14 @@ component Btn inherits Rectangle {
     opacity: root.enabled ? 1 : 0.5;
     background: root.primary
         ? (ta.has-hover ? Theme.accent-hover : Theme.accent)
+        : root.lit ? Theme.accent-soft
         : (ta.has-hover ? Theme.soft-hover : Theme.soft);
-    animate background { duration: 120ms; }
+    border-width: (root.lit && !root.primary) ? 1px : 0px;
+    border-color: Theme.accent;
+    // Soft glow while lit.
+    drop-shadow-blur: root.lit ? 16px : 0px;
+    drop-shadow-color: root.lit ? #6d5dfc8c : transparent;
+    animate background, drop-shadow-blur, drop-shadow-color { duration: 250ms; }
 
     content := HorizontalLayout {
         alignment: center;
@@ -75,16 +83,16 @@ component Btn inherits Rectangle {
                 viewbox-width: 24;
                 viewbox-height: 24;
                 commands: root.icon;
-                stroke: root.primary ? white : Theme.text;
+                stroke: root.ink;
                 stroke-width: 1.6px;
                 fill: transparent;
             }
         }
         Text {
             text: root.text;
-            color: root.primary ? white : Theme.text;
+            color: root.ink;
             font-size: root.font-size;
-            font-weight: root.primary ? 600 : 500;
+            font-weight: (root.primary || root.lit) ? 600 : 500;
             vertical-alignment: center;
         }
     }
@@ -251,6 +259,7 @@ export component AppWindow inherits Window {
 
     // "Grab from browser" exists on Windows and macOS only.
     in property <bool> grab-supported;
+    in property <bool> grab-ready;   // the browser is on a page that can be grabbed
     callback grab();
 
     // Mini mode: a small always-on-top strip.
@@ -294,6 +303,7 @@ export component AppWindow inherits Window {
     callback open-folder();
     callback job-action(int);
     callback job-delete(int);
+    callback sign-in-needed(int);   // a download failed because the site wants a login
     callback clear-finished();
     callback settings-changed();
     callback dialog-result(int);   // 0 = cancel, 1 = primary, 2 = secondary
@@ -310,7 +320,7 @@ export component AppWindow inherits Window {
         padding: 0px;
         spacing: 0px;
 
-        // Header: app icon and name, drag area, pin, mini mode, window buttons.
+        // Header: drag area, pin, mini mode, window buttons. No icon or name, by design.
         Rectangle {
             height: 34px;
             TouchArea {
@@ -325,23 +335,8 @@ export component AppWindow inherits Window {
                 padding-left: root.mac-titlebar ? 80px : 14px;
                 padding-right: 8px;
                 spacing: 2px;
-                VerticalLayout {
-                    alignment: center;
-                    padding-right: 5px;
-                    Image {
-                        source: @image-url("../assets/icon.png");
-                        width: 18px;
-                        height: 18px;
-                    }
-                }
-                Text {
-                    text: "YT Downloader";
-                    color: Theme.text;
-                    font-size: 13px;
-                    font-weight: 600;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                }
+                // Empty stretch: the header is a clean drag area with the buttons at the right.
+                Rectangle { horizontal-stretch: 1; }
                 VerticalLayout {
                     alignment: center;
                     pin := IconBtn {
@@ -409,7 +404,7 @@ export component AppWindow inherits Window {
             if root.grab-supported: Btn {
                 text: "Grab from browser";
                 icon: Icons.browser;
-                primary: true;
+                primary: root.grab-ready;
                 height: 40px;
                 font-size: 14px;
                 clicked => { root.grab(); }
@@ -605,6 +600,7 @@ export component AppWindow inherits Window {
                 if root.grab-supported: Btn {
                     text: "Grab from browser";
                     icon: Icons.browser;
+                    lit: root.grab-ready;
                     height: 42px;
                     font-size: 14px;
                     horizontal-stretch: 1;

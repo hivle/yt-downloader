@@ -12,6 +12,7 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -107,6 +108,12 @@ struct Shared {
     cancelled: Mutex<HashSet<i32>>,
     running: Mutex<HashMap<i32, u32>>, // job id -> process id
     files: Mutex<HashMap<i32, Vec<PathBuf>>>, // job id -> files it saved
+    /// Downloads that failed because the site wanted a login, kept so they can be retried.
+    needs_sign_in: Mutex<HashMap<i32, Request>>,
+    /// Whether to keep checking the browser so the Grab button can light up.
+    watch_browser: AtomicBool,
+    /// Set while the window is hidden in the tray: no point checking then.
+    window_hidden: AtomicBool,
 }
 
 impl Shared {
@@ -299,6 +306,9 @@ fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
 enum Pending {
     Download(Request),
     Delete(i32),
+    /// A download that needs a login. `retry_with` is the browser to retry with,
+    /// or None when the answer is to open settings instead.
+    SignIn { id: i32, req: Request, retry_with: Option<String> },
 }
 
 enum Outcome {
@@ -307,8 +317,33 @@ enum Outcome {
     Failed(String),
 }
 
+/// Whether a yt-dlp error means "this needs an account": age-restricted,
+/// private, members-only, or the site asking to confirm you're not a bot.
+fn error_needs_sign_in(message: &str) -> bool {
+    let m = message.to_lowercase();
+    [
+        "sign in to confirm",
+        "age-restricted",
+        "age restricted",
+        "confirm your age",
+        "login required",
+        "log in to",
+        "cookies-from-browser",
+        "private video",
+        "members-only",
+        "members only",
+        "requires authentication",
+    ]
+    .iter()
+    .any(|p| m.contains(p))
+}
+
 fn run_job(weak: Weak<AppWindow>, shared: Arc<Shared>, id: i32, req: Request) {
     let outcome = run_job_inner(&weak, &shared, id, &req);
+    let ask_sign_in = matches!(&outcome, Outcome::Failed(msg) if error_needs_sign_in(msg));
+    if ask_sign_in {
+        shared.needs_sign_in.lock().unwrap().insert(id, req.clone());
+    }
     shared.running.lock().unwrap().remove(&id);
     shared.cancelled.lock().unwrap().remove(&id);
     let has_file = shared.files.lock().unwrap().get(&id).map(|f| !f.is_empty()).unwrap_or(false);
@@ -327,6 +362,9 @@ fn run_job(weak: Weak<AppWindow>, shared: Arc<Shared>, id: i32, req: Request) {
             }
         }
     });
+    if ask_sign_in {
+        let _ = weak.upgrade_in_event_loop(move |ui| ui.invoke_sign_in_needed(id));
+    }
 }
 
 fn run_job_inner(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request) -> Outcome {
@@ -623,6 +661,11 @@ fn main() -> Result<(), slint::PlatformError> {
         cancelled: Mutex::new(HashSet::new()),
         running: Mutex::new(HashMap::new()),
         files: Mutex::new(HashMap::new()),
+        needs_sign_in: Mutex::new(HashMap::new()),
+        // On macOS, asking a browser for its address shows a permission prompt,
+        // so only start watching there after the user has pressed Grab once.
+        watch_browser: AtomicBool::new(cfg!(windows)),
+        window_hidden: AtomicBool::new(false),
     });
 
     let labels: Vec<SharedString> = QUALITIES.iter().map(|q| q.0.into()).collect();
@@ -827,6 +870,63 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    ui.on_sign_in_needed({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        let pending = pending.clone();
+        let set_mini = set_mini.clone();
+        move |id| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(req) = shared.needs_sign_in.lock().unwrap().remove(&id) else { return };
+            if ui.get_dialog_visible() {
+                return; // another question is open; the row still shows the error
+            }
+            set_mini(false);
+
+            let (title, text, primary, retry_with) = match (&req.browser, detected_browser) {
+                // Not signed in, and we know the default browser: offer a one-click retry.
+                (None, Some(browser)) => (
+                    "This video needs you to be signed in",
+                    format!(
+                        "The site only shows this video to signed-in accounts. That usually means it is \
+                         age-restricted, private or members-only.\n\nThe app can borrow the login from your \
+                         browser ({browser}). You need to be signed in to the site there."
+                    ),
+                    format!("Retry signed in with {browser}"),
+                    Some(browser.to_string()),
+                ),
+                // Not signed in, default browser unknown: send them to the setting.
+                (None, None) => (
+                    "This video needs you to be signed in",
+                    "The site only shows this video to signed-in accounts. That usually means it is \
+                     age-restricted, private or members-only.\n\nOpen settings, choose the browser you are \
+                     signed in with under \"Sign in\", then download again."
+                        .to_string(),
+                    "Open settings".to_string(),
+                    None,
+                ),
+                // Already using a browser login and it still failed.
+                (Some(browser), _) => (
+                    "Signing in didn't work",
+                    format!(
+                        "The app used your {browser} login, but the site still refused. Check that you are \
+                         signed in to the site in {browser} and that your account is allowed to watch this \
+                         video. Closing {browser} first can help, and Firefox logins tend to work most \
+                         reliably. You can pick a different browser in settings."
+                    ),
+                    "Open settings".to_string(),
+                    None,
+                ),
+            };
+            *pending.borrow_mut() = Some(Pending::SignIn { id, req, retry_with });
+            ui.set_dialog_title(title.into());
+            ui.set_dialog_text(text.into());
+            ui.set_dialog_primary(primary.into());
+            ui.set_dialog_secondary("".into());
+            ui.set_dialog_visible(true);
+        }
+    });
+
     ui.on_job_delete({
         let weak = ui.as_weak();
         let shared = shared.clone();
@@ -869,6 +969,21 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     start_job(req);
                 }
+                Some(Pending::SignIn { id, mut req, retry_with }) if choice == 1 => match retry_with {
+                    Some(browser) => {
+                        // Remember the choice, drop the failed row, and try again signed in.
+                        ui.set_browser_index(1);
+                        save_settings(&ui);
+                        with_jobs(&ui, |jobs| {
+                            if let Some(row) = (0..jobs.row_count()).find(|&i| jobs.row_data(i).map(|j| j.id) == Some(id)) {
+                                jobs.remove(row);
+                            }
+                        });
+                        req.browser = Some(browser);
+                        start_job(req);
+                    }
+                    None => ui.set_show_settings(true),
+                },
                 Some(Pending::Delete(id)) if choice == 1 => {
                     let files = shared.files.lock().unwrap().remove(&id).unwrap_or_default();
                     let mut failed = 0;
@@ -937,18 +1052,43 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    // Light up the Grab button while the browser is on a page that can be grabbed.
+    // The address is only compared, never stored.
+    if browser::supported() {
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            let mut last = false;
+            loop {
+                std::thread::sleep(Duration::from_millis(2500));
+                let watching = shared.watch_browser.load(Ordering::Relaxed)
+                    && !shared.window_hidden.load(Ordering::Relaxed);
+                let ready = watching && browser::grab_url().map(|u| browser::is_grab_target(&u)).unwrap_or(false);
+                if ready != last {
+                    last = ready;
+                    if weak.upgrade_in_event_loop(move |ui| ui.set_grab_ready(ready)).is_err() {
+                        break; // the window is gone
+                    }
+                }
+            }
+        });
+    }
+
     ui.on_grab({
         let weak = ui.as_weak();
+        let shared = shared.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return };
             ui.set_status("Looking for a browser tab…".into());
             ui.set_status_ok(true);
             let weak = weak.clone();
+            let shared = shared.clone();
             // Off the window's thread: reading another program's window can take a moment.
             std::thread::spawn(move || {
                 let found = browser::grab_url();
                 let _ = weak.upgrade_in_event_loop(move |ui| match found {
                     Some(url) => {
+                        shared.watch_browser.store(true, Ordering::Relaxed);
                         ui.set_status("".into());
                         ui.set_url(url.into());
                         ui.invoke_download();
@@ -1043,9 +1183,11 @@ fn main() -> Result<(), slint::PlatformError> {
 
     ui.on_minimize({
         let weak = ui.as_weak();
+        let shared = shared.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return };
             if has_tray {
+                shared.window_hidden.store(true, Ordering::Relaxed);
                 ui.window().with_winit_window(|w| w.set_visible(false));
             } else {
                 ui.window().set_minimized(true);
@@ -1058,9 +1200,11 @@ fn main() -> Result<(), slint::PlatformError> {
         let timer = slint::Timer::default();
         if let Some(tray) = tray {
             let weak = ui.as_weak();
+            let shared_for_tray = shared.clone();
             timer.start(slint::TimerMode::Repeated, Duration::from_millis(150), move || {
                 match tray.poll() {
                     Some(tray::Action::Show) => {
+                        shared_for_tray.window_hidden.store(false, Ordering::Relaxed);
                         if let Some(ui) = weak.upgrade() {
                             ui.window().with_winit_window(|w| {
                                 w.set_visible(true);
@@ -1116,4 +1260,19 @@ fn main() -> Result<(), slint::PlatformError> {
         kill_tree(*pid);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::error_needs_sign_in;
+
+    #[test]
+    fn spots_errors_that_need_a_login() {
+        assert!(error_needs_sign_in("ERROR: [youtube] abc: Sign in to confirm your age. This video may be inappropriate for some users."));
+        assert!(error_needs_sign_in("ERROR: [youtube] abc: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies"));
+        assert!(error_needs_sign_in("ERROR: [youtube] abc: Private video. Sign in if you've been granted access to this video"));
+        assert!(error_needs_sign_in("ERROR: [youtube] abc: Join this channel to get access to members-only content"));
+        assert!(!error_needs_sign_in("ERROR: [youtube] abc: Video unavailable"));
+        assert!(!error_needs_sign_in("ERROR: unable to download video data: HTTP Error 403: Forbidden"));
+    }
 }

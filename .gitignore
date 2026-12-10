@@ -1,10 +1,4 @@
-bin/
-obj/
-out/
-publish/
-*.user
-*.suo
-.vs/
-.idea/
+target/
 .vscode/
+.idea/
 *.log
