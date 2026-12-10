@@ -79,8 +79,11 @@ Hover over any icon and the bar at the bottom of the window explains it.
 
 - **Quality.** Video from 360p up to the best available, or audio only: best
   original quality, M4A, or MP3 at 320, 192 or 128 kbps.
-- **Sign in.** Pick a browser you are signed in to (or *default browser*) and
-  the app uses that login for age-restricted or private videos.
+- **Sign in.** *Automatic* or *Off*. With Automatic, downloads run without any
+  login, and only when a site refuses a video (age-restricted, private,
+  members-only) does the app retry using the site logins saved in the browsers
+  on your computer, your default browser first. If none works, a pop-up
+  explains what to do.
 - **Save to.** The folder downloads go to. The folder icon changes it.
 
 ### Good to know

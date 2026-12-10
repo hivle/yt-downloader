@@ -43,16 +43,15 @@ const QUALITIES: &[(&str, &str, &str, &str)] = &[
 ];
 const DEFAULT_QUALITY: usize = 5;
 
-/// Index 0 = no sign-in, index 1 = whatever the system's default browser is.
-const BROWSERS: &[&str] = &[
-    "None", "Default browser", "chrome", "edge", "firefox", "brave", "opera", "vivaldi", "chromium", "safari",
-];
+/// Sign-in choices. Index 0: when a site demands a login, retry with the browser
+/// logins found on this computer. Index 1: never use them.
+const SIGN_IN: &[&str] = &["Automatic (only when a video needs it)", "Off"];
 
 #[derive(Serialize, Deserialize, Default)]
 struct Settings {
     save_dir: Option<String>,
     quality: Option<usize>,
-    browser: Option<usize>,
+    sign_in_auto: Option<bool>,
     on_top: Option<bool>,
 }
 
@@ -71,7 +70,7 @@ fn save_settings(ui: &AppWindow) {
     let s = Settings {
         save_dir: Some(ui.get_save_dir().to_string()),
         quality: Some(ui.get_quality_index().max(0) as usize),
-        browser: Some(ui.get_browser_index().max(0) as usize),
+        sign_in_auto: Some(ui.get_browser_index() == 0),
         on_top: Some(ui.get_on_top()),
     };
     let _ = std::fs::create_dir_all(tools::app_dir());
@@ -97,7 +96,10 @@ struct Request {
     audio: String,
     audio_quality: String,
     playlist: bool,
+    /// Browser whose saved login this attempt uses, if any.
     browser: Option<String>,
+    /// If the site demands a login, retry with the browser logins on this computer.
+    auto_sign_in: bool,
 }
 
 /// State shared between the window and the download threads.
@@ -109,7 +111,8 @@ struct Shared {
     running: Mutex<HashMap<i32, u32>>, // job id -> process id
     files: Mutex<HashMap<i32, Vec<PathBuf>>>, // job id -> files it saved
     /// Downloads that failed because the site wanted a login, kept so they can be retried.
-    needs_sign_in: Mutex<HashMap<i32, Request>>,
+    /// Value: the request, and the browsers whose logins were already tried.
+    needs_sign_in: Mutex<HashMap<i32, (Request, Vec<String>)>>,
     /// Whether to keep checking the browser so the Grab button can light up.
     watch_browser: AtomicBool,
     /// Set while the window is hidden in the tray: no point checking then.
@@ -306,9 +309,8 @@ fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
 enum Pending {
     Download(Request),
     Delete(i32),
-    /// A download that needs a login. `retry_with` is the browser to retry with,
-    /// or None when the answer is to open settings instead.
-    SignIn { id: i32, req: Request, retry_with: Option<String> },
+    /// A download that failed because the site wants a login; answering yes retries it.
+    SignIn { id: i32, req: Request },
 }
 
 enum Outcome {
@@ -340,10 +342,7 @@ fn error_needs_sign_in(message: &str) -> bool {
 
 fn run_job(weak: Weak<AppWindow>, shared: Arc<Shared>, id: i32, req: Request) {
     let outcome = run_job_inner(&weak, &shared, id, &req);
-    let ask_sign_in = matches!(&outcome, Outcome::Failed(msg) if error_needs_sign_in(msg));
-    if ask_sign_in {
-        shared.needs_sign_in.lock().unwrap().insert(id, req.clone());
-    }
+    let ask_sign_in = shared.needs_sign_in.lock().unwrap().contains_key(&id);
     shared.running.lock().unwrap().remove(&id);
     shared.cancelled.lock().unwrap().remove(&id);
     let has_file = shared.files.lock().unwrap().get(&id).map(|f| !f.is_empty()).unwrap_or(false);
@@ -399,7 +398,44 @@ fn run_job_inner(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Re
         }
         *free -= 1;
     }
-    let outcome = download(weak, shared, id, req);
+    let mut outcome = download(weak, shared, id, req);
+
+    // The site wants a login. With automatic sign-in, retry with each browser
+    // login found on this computer until one works.
+    let first_error = match &outcome {
+        Outcome::Failed(msg) if error_needs_sign_in(msg) => Some(msg.clone()),
+        _ => None,
+    };
+    if let Some(first_error) = first_error {
+        let mut tried: Vec<String> = Vec::new();
+        if req.auto_sign_in && req.browser.is_none() {
+            for browser in tools::installed_browsers() {
+                if shared.is_cancelled(id) {
+                    outcome = Outcome::Cancelled;
+                    break;
+                }
+                update_job(weak, id, move |j| {
+                    j.progress = 0.0;
+                    j.status = format!("This video needs a login — trying your {browser} login…").into();
+                });
+                tried.push(browser.to_string());
+                let mut attempt = req.clone();
+                attempt.browser = Some(browser.to_string());
+                match download(weak, shared, id, &attempt) {
+                    Outcome::Failed(_) => {}
+                    other => {
+                        outcome = other;
+                        break;
+                    }
+                }
+            }
+        }
+        if matches!(outcome, Outcome::Failed(_)) {
+            // Keep the site's own message on the row, and explain in a pop-up.
+            outcome = Outcome::Failed(first_error);
+            shared.needs_sign_in.lock().unwrap().insert(id, (req.clone(), tried));
+        }
+    }
     {
         let (lock, cv) = &shared.free_slots;
         *lock.lock().unwrap() += 1;
@@ -671,19 +707,9 @@ fn main() -> Result<(), slint::PlatformError> {
     let labels: Vec<SharedString> = QUALITIES.iter().map(|q| q.0.into()).collect();
     ui.set_qualities(ModelRc::new(VecModel::from(labels)));
     ui.set_quality_index(settings.quality.filter(|&i| i < QUALITIES.len()).unwrap_or(DEFAULT_QUALITY) as i32);
-    let detected_browser = tools::default_browser();
-    let browsers: Vec<SharedString> = BROWSERS
-        .iter()
-        .enumerate()
-        .map(|(i, b)| match (i, detected_browser) {
-            (0, _) => "No sign-in".into(),
-            (1, Some(name)) => format!("Sign in: default browser ({name})").into(),
-            (1, None) => "Sign in: default browser (not found)".into(),
-            _ => format!("Sign in: {b}").into(),
-        })
-        .collect();
+    let browsers: Vec<SharedString> = SIGN_IN.iter().map(|b| (*b).into()).collect();
     ui.set_browsers(ModelRc::new(VecModel::from(browsers)));
-    ui.set_browser_index(settings.browser.filter(|&i| i < BROWSERS.len()).unwrap_or(0) as i32);
+    ui.set_browser_index(if settings.sign_in_auto.unwrap_or(true) { 0 } else { 1 });
     ui.set_save_dir(settings.save_dir.unwrap_or_else(default_save_dir).into());
     ui.set_on_top(settings.on_top.unwrap_or(false));
     ui.set_jobs(ModelRc::new(VecModel::<Job>::default()));
@@ -825,7 +851,6 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             };
             let q = QUALITIES[(ui.get_quality_index().max(0) as usize).min(QUALITIES.len() - 1)];
-            let b = (ui.get_browser_index().max(0) as usize).min(BROWSERS.len() - 1);
             let mut req = Request {
                 url: url.clone(),
                 out_dir: ui.get_save_dir().to_string(),
@@ -833,16 +858,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 audio: q.2.to_string(),
                 audio_quality: q.3.to_string(),
                 playlist: false,
-                browser: match b {
-                    0 => None,
-                    1 => detected_browser.map(str::to_string),
-                    _ => Some(BROWSERS[b].to_string()),
-                },
+                browser: None,
+                auto_sign_in: ui.get_browser_index() == 0,
             };
-
-            if b == 1 && detected_browser.is_none() {
-                append_log(&ui, "Couldn't tell which browser is your default, so this download runs without sign-in.");
-            }
 
             // The question below doesn't fit in the mini window.
             if url_is_youtube_channel(&url) || url_has_playlist(&url) {
@@ -877,48 +895,46 @@ fn main() -> Result<(), slint::PlatformError> {
         let set_mini = set_mini.clone();
         move |id| {
             let Some(ui) = weak.upgrade() else { return };
-            let Some(req) = shared.needs_sign_in.lock().unwrap().remove(&id) else { return };
+            let Some((req, tried)) = shared.needs_sign_in.lock().unwrap().remove(&id) else { return };
             if ui.get_dialog_visible() {
                 return; // another question is open; the row still shows the error
             }
             set_mini(false);
 
-            let (title, text, primary, retry_with) = match (&req.browser, detected_browser) {
-                // Not signed in, and we know the default browser: offer a one-click retry.
-                (None, Some(browser)) => (
+            const WHY: &str = "The site only shows this video to signed-in accounts. That usually means it is \
+                               age-restricted, private or members-only.";
+            let (title, text, primary) = if !req.auto_sign_in {
+                (
                     "This video needs you to be signed in",
                     format!(
-                        "The site only shows this video to signed-in accounts. That usually means it is \
-                         age-restricted, private or members-only.\n\nThe app can borrow the login from your \
-                         browser ({browser}). You need to be signed in to the site there."
+                        "{WHY}\n\nThe app can use the site login saved in a browser on this computer. \
+                         Automatic sign-in is switched off in settings."
                     ),
-                    format!("Retry signed in with {browser}"),
-                    Some(browser.to_string()),
-                ),
-                // Not signed in, default browser unknown: send them to the setting.
-                (None, None) => (
+                    "Turn it on and retry",
+                )
+            } else if tried.is_empty() {
+                (
                     "This video needs you to be signed in",
-                    "The site only shows this video to signed-in accounts. That usually means it is \
-                     age-restricted, private or members-only.\n\nOpen settings, choose the browser you are \
-                     signed in with under \"Sign in\", then download again."
-                        .to_string(),
-                    "Open settings".to_string(),
-                    None,
-                ),
-                // Already using a browser login and it still failed.
-                (Some(browser), _) => (
+                    format!(
+                        "{WHY}\n\nThe app looked for a browser login to use (Chrome, Edge, Firefox, Brave, \
+                         Opera, Vivaldi) and found none on this computer. Sign in to the site in one of \
+                         those browsers, then try again."
+                    ),
+                    "Try again",
+                )
+            } else {
+                (
                     "Signing in didn't work",
                     format!(
-                        "The app used your {browser} login, but the site still refused. Check that you are \
-                         signed in to the site in {browser} and that your account is allowed to watch this \
-                         video. Closing {browser} first can help, and Firefox logins tend to work most \
-                         reliably. You can pick a different browser in settings."
+                        "{WHY}\n\nThe app tried the logins from {} and the site still refused. Sign in to the \
+                         site in one of those browsers, then try again. Closing the browser first can help, \
+                         and Firefox logins tend to work most reliably.",
+                        tried.join(", ")
                     ),
-                    "Open settings".to_string(),
-                    None,
-                ),
+                    "Try again",
+                )
             };
-            *pending.borrow_mut() = Some(Pending::SignIn { id, req, retry_with });
+            *pending.borrow_mut() = Some(Pending::SignIn { id, req });
             ui.set_dialog_title(title.into());
             ui.set_dialog_text(text.into());
             ui.set_dialog_primary(primary.into());
@@ -969,21 +985,19 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     start_job(req);
                 }
-                Some(Pending::SignIn { id, mut req, retry_with }) if choice == 1 => match retry_with {
-                    Some(browser) => {
-                        // Remember the choice, drop the failed row, and try again signed in.
-                        ui.set_browser_index(1);
-                        save_settings(&ui);
-                        with_jobs(&ui, |jobs| {
-                            if let Some(row) = (0..jobs.row_count()).find(|&i| jobs.row_data(i).map(|j| j.id) == Some(id)) {
-                                jobs.remove(row);
-                            }
-                        });
-                        req.browser = Some(browser);
-                        start_job(req);
-                    }
-                    None => ui.set_show_settings(true),
-                },
+                Some(Pending::SignIn { id, mut req }) if choice == 1 => {
+                    // Make sure automatic sign-in is on, drop the failed row, and try again.
+                    ui.set_browser_index(0);
+                    save_settings(&ui);
+                    with_jobs(&ui, |jobs| {
+                        if let Some(row) = (0..jobs.row_count()).find(|&i| jobs.row_data(i).map(|j| j.id) == Some(id)) {
+                            jobs.remove(row);
+                        }
+                    });
+                    req.auto_sign_in = true;
+                    req.browser = None;
+                    start_job(req);
+                }
                 Some(Pending::Delete(id)) if choice == 1 => {
                     let files = shared.files.lock().unwrap().remove(&id).unwrap_or_default();
                     let mut failed = 0;

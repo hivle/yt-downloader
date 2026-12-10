@@ -420,3 +420,59 @@ mod tests {
         assert_eq!(browser_from_id("some-unknown-thing"), None);
     }
 }
+
+/// Browsers on this computer whose saved logins yt-dlp can read, most promising
+/// first: the default browser, then Firefox (its logins are the easiest to
+/// read), then the rest.
+pub fn installed_browsers() -> Vec<&'static str> {
+    let home = dirs::home_dir().unwrap_or_default();
+    let local = dirs::data_local_dir().unwrap_or_default();
+    let config = dirs::config_dir().unwrap_or_default();
+    let candidates: Vec<(&'static str, PathBuf)> = if cfg!(windows) {
+        vec![
+            ("firefox", config.join("Mozilla/Firefox/Profiles")),
+            ("chrome", local.join("Google/Chrome/User Data")),
+            ("edge", local.join("Microsoft/Edge/User Data")),
+            ("brave", local.join("BraveSoftware/Brave-Browser/User Data")),
+            ("vivaldi", local.join("Vivaldi/User Data")),
+            ("opera", config.join("Opera Software/Opera Stable")),
+            ("chromium", local.join("Chromium/User Data")),
+        ]
+    } else if cfg!(target_os = "macos") {
+        vec![
+            ("firefox", config.join("Firefox/Profiles")),
+            ("chrome", config.join("Google/Chrome")),
+            ("edge", config.join("Microsoft Edge")),
+            ("brave", config.join("BraveSoftware/Brave-Browser")),
+            ("vivaldi", config.join("Vivaldi")),
+            ("opera", config.join("com.operasoftware.Opera")),
+            ("chromium", config.join("Chromium")),
+            ("safari", home.join("Library/Safari")),
+        ]
+    } else {
+        vec![
+            ("firefox", home.join(".mozilla/firefox")),
+            ("firefox", home.join("snap/firefox/common/.mozilla/firefox")),
+            ("chrome", config.join("google-chrome")),
+            ("edge", config.join("microsoft-edge")),
+            ("brave", config.join("BraveSoftware/Brave-Browser")),
+            ("vivaldi", config.join("vivaldi")),
+            ("opera", config.join("opera")),
+            ("chromium", config.join("chromium")),
+        ]
+    };
+
+    let mut found: Vec<&'static str> = Vec::new();
+    for (name, path) in candidates {
+        if path.is_dir() && !found.contains(&name) {
+            found.push(name);
+        }
+    }
+    if let Some(default) = default_browser() {
+        if let Some(pos) = found.iter().position(|b| *b == default) {
+            let b = found.remove(pos);
+            found.insert(0, b);
+        }
+    }
+    found
+}
