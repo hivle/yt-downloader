@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod browser;
 mod tools;
+mod updates;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -21,17 +23,20 @@ slint::include_modules!();
 const INFO_PREFIX: &str = "YTDL_INFO::";
 const LOG_MAX_CHARS: usize = 20_000;
 
-/// (label, video height or "" for best, audio format or "")
-const QUALITIES: &[(&str, &str, &str)] = &[
-    ("Best available", "", ""),
-    ("2160p (4K)", "2160", ""),
-    ("1440p", "1440", ""),
-    ("1080p", "1080", ""),
-    ("720p", "720", ""),
-    ("480p", "480", ""),
-    ("360p", "360", ""),
-    ("Audio only – M4A (fast)", "", "m4a"),
-    ("Audio only – MP3", "", "mp3"),
+/// (label, video height or "" for best, audio format or "", MP3 bitrate or "")
+const QUALITIES: &[(&str, &str, &str, &str)] = &[
+    ("Video – best available", "", "", ""),
+    ("Video – 2160p (4K)", "2160", "", ""),
+    ("Video – 1440p", "1440", "", ""),
+    ("Video – 1080p", "1080", "", ""),
+    ("Video – 720p", "720", "", ""),
+    ("Video – 480p", "480", "", ""),
+    ("Video – 360p", "360", "", ""),
+    ("Audio – best quality (original format)", "", "best", ""),
+    ("Audio – M4A (fast, no conversion)", "", "m4a", ""),
+    ("Audio – MP3 320 kbps", "", "mp3", "320K"),
+    ("Audio – MP3 192 kbps", "", "mp3", "192K"),
+    ("Audio – MP3 128 kbps", "", "mp3", "128K"),
 ];
 const DEFAULT_QUALITY: usize = 5;
 
@@ -87,6 +92,7 @@ struct Request {
     out_dir: String,
     height: String,
     audio: String,
+    audio_quality: String,
     playlist: bool,
     browser: Option<String>,
 }
@@ -181,7 +187,29 @@ fn update_job(weak: &Weak<AppWindow>, id: i32, f: impl FnOnce(&mut Job) + Send +
                 jobs.set_row_data(row, job);
             }
         });
+        refresh_summary(&ui);
     });
+}
+
+/// One-line overall progress, shown in mini mode.
+fn refresh_summary(ui: &AppWindow) {
+    let mut active: Vec<Job> = Vec::new();
+    let mut total = 0;
+    with_jobs(ui, |jobs| {
+        total = jobs.row_count();
+        active = jobs.iter().filter(|j| j.active).collect();
+    });
+    let (text, progress) = match active.len() {
+        0 if total == 0 => ("Ready".to_string(), 0.0),
+        0 => (format!("{total} finished"), 1.0),
+        1 => (format!("{} · {}", active[0].status, active[0].title), active[0].progress),
+        n => {
+            let avg = active.iter().map(|j| j.progress).sum::<f32>() / n as f32;
+            (format!("{n} downloading · {:.0}%", avg * 100.0), avg)
+        }
+    };
+    ui.set_mini_status(text.into());
+    ui.set_mini_progress(progress);
 }
 
 fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
@@ -235,7 +263,12 @@ fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
 
     match req.audio.as_str() {
         "m4a" => args.extend(["-x", "--audio-format", "m4a"].map(String::from)),
-        "mp3" => args.extend(["-x", "--audio-format", "mp3", "--audio-quality", "192K"].map(String::from)),
+        "mp3" => {
+            args.extend(["-x", "--audio-format", "mp3", "--audio-quality"].map(String::from));
+            args.push(if req.audio_quality.is_empty() { "192K".into() } else { req.audio_quality.clone() });
+        }
+        // Keep whatever the site serves (usually Opus): best quality, no re-encoding.
+        "best" => args.push("-x".into()),
         _ if ffmpeg.is_some() => {
             // Prefer H.264/AAC at the chosen resolution: plays smoothly on weak hardware.
             args.extend(["-S", "res,vcodec:h264,acodec:aac", "--merge-output-format", "mp4"].map(String::from))
@@ -480,6 +513,22 @@ fn start_setup(weak: Weak<AppWindow>, shared: Arc<Shared>) {
         let (lock, cv) = &shared.setup_done;
         *lock.lock().unwrap() = true;
         cv.notify_all();
+
+        // Only a reminder: nothing is downloaded or installed here.
+        updates::cleanup_after_update();
+        match updates::newer_build() {
+            Ok(Some(build)) => {
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_update_build(build as i32);
+                    ui.set_update_text(format!("A newer version of the app is available (version {build}).").into());
+                    ui.set_update_button(
+                        if updates::can_self_install() { "Update now" } else { "Open download page" }.into(),
+                    );
+                });
+            }
+            Ok(None) => {}
+            Err(e) => log(format!("Couldn't check for a newer app version: {e}")),
+        }
     });
 }
 
@@ -505,6 +554,12 @@ fn round_window_corners(ui: &AppWindow) {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    // Diagnostic: print the address "Grab from browser" would use, then exit.
+    if std::env::args().nth(1).as_deref() == Some("--print-browser-url") {
+        println!("{}", browser::grab_url().unwrap_or_else(|| "(none found)".into()));
+        return Ok(());
+    }
+
     // macOS keeps its own close/minimize/zoom buttons, laid over the app's header.
     #[cfg(target_os = "macos")]
     {
@@ -554,6 +609,95 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_save_dir(settings.save_dir.unwrap_or_else(default_save_dir).into());
     ui.set_on_top(settings.on_top.unwrap_or(false));
     ui.set_jobs(ModelRc::new(VecModel::<Job>::default()));
+    ui.set_grab_supported(browser::supported());
+
+    // Mini mode: a small always-on-top strip. Remembers the full window's size.
+    let set_mini = {
+        let weak = ui.as_weak();
+        let full_size: Rc<RefCell<Option<slint::LogicalSize>>> = Rc::new(RefCell::new(None));
+        Rc::new(move |mini: bool| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_mini() == mini {
+                return;
+            }
+            let window = ui.window();
+            if mini {
+                window.set_maximized(false);
+                *full_size.borrow_mut() = Some(window.size().to_logical(window.scale_factor()));
+                ui.set_mini(true);
+                let height = if ui.get_grab_supported() { 142.0 } else { 150.0 };
+                window.set_size(slint::LogicalSize::new(380.0, height));
+            } else {
+                ui.set_mini(false);
+                let size = full_size.borrow_mut().take().unwrap_or(slint::LogicalSize::new(540.0, 680.0));
+                window.set_size(size);
+            }
+        })
+    };
+    ui.on_toggle_mini({
+        let weak = ui.as_weak();
+        let set_mini = set_mini.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                set_mini(!ui.get_mini());
+            }
+        }
+    });
+
+    // New-version reminder. Installing only ever happens from this button.
+    let update_installed = Rc::new(RefCell::new(false));
+    ui.on_update_dismissed({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_update_text("".into());
+            }
+        }
+    });
+    ui.on_update_clicked({
+        let weak = ui.as_weak();
+        let update_installed = update_installed.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if *update_installed.borrow() {
+                match updates::relaunch() {
+                    Ok(()) => {
+                        let _ = slint::quit_event_loop();
+                    }
+                    Err(e) => ui.set_update_text(format!("Couldn't restart ({e}). Close and reopen the app.").into()),
+                }
+                return;
+            }
+            let build = ui.get_update_build();
+            if build <= 0 || !updates::can_self_install() {
+                let _ = open::that(updates::RELEASES_PAGE);
+                return;
+            }
+            ui.set_update_text(format!("Downloading version {build}…").into());
+            ui.set_update_button("".into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let result = updates::install(build as u64).map_err(|e| e.to_string());
+                let _ = weak.upgrade_in_event_loop(move |ui| match result {
+                    Ok(()) => {
+                        ui.set_update_text(format!("Version {build} is installed. Restart the app to start using it.").into());
+                        ui.set_update_button("Restart now".into());
+                        ui.set_update_done(true);
+                    }
+                    Err(e) => {
+                        ui.set_update_text(format!("The update didn't install: {e}").into());
+                        ui.set_update_button("Open download page".into());
+                        ui.set_update_build(0);
+                    }
+                });
+            });
+        }
+    });
+    // The click handler runs on the window's thread; mirror "installed" into its flag.
+    ui.on_update_done_changed({
+        let update_installed = update_installed.clone();
+        move |done| *update_installed.borrow_mut() = done
+    });
 
     let next_id = Rc::new(RefCell::new(1i32));
     // A download waiting for the playlist / channel question to be answered.
@@ -581,6 +725,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 });
             });
             ui.set_url("".into());
+            refresh_summary(&ui);
             let weak = weak.clone();
             let shared = shared.clone();
             std::thread::spawn(move || run_job(weak, shared, id, req));
@@ -591,6 +736,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak();
         let pending = pending.clone();
         let start_job = start_job.clone();
+        let set_mini = set_mini.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return };
             let Some(url) = extract_url(&ui.get_url()) else {
@@ -605,6 +751,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 out_dir: ui.get_save_dir().to_string(),
                 height: q.1.to_string(),
                 audio: q.2.to_string(),
+                audio_quality: q.3.to_string(),
                 playlist: false,
                 browser: match b {
                     0 => None,
@@ -615,6 +762,11 @@ fn main() -> Result<(), slint::PlatformError> {
 
             if b == 1 && detected_browser.is_none() {
                 append_log(&ui, "Couldn't tell which browser is your default, so this download runs without sign-in.");
+            }
+
+            // The question below doesn't fit in the mini window.
+            if url_is_youtube_channel(&url) || url_has_playlist(&url) {
+                set_mini(false);
             }
 
             if url_is_youtube_channel(&url) {
@@ -674,6 +826,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     jobs.remove(row);
                 }
             });
+            refresh_summary(&ui);
         }
     });
 
@@ -687,6 +840,32 @@ fn main() -> Result<(), slint::PlatformError> {
                         jobs.remove(i);
                     }
                 }
+            });
+            refresh_summary(&ui);
+        }
+    });
+
+    ui.on_grab({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_status("Looking for a browser tab…".into());
+            ui.set_status_ok(true);
+            let weak = weak.clone();
+            // Off the window's thread: reading another program's window can take a moment.
+            std::thread::spawn(move || {
+                let found = browser::grab_url();
+                let _ = weak.upgrade_in_event_loop(move |ui| match found {
+                    Some(url) => {
+                        ui.set_status("Got the link from your browser.".into());
+                        ui.set_url(url.into());
+                        ui.invoke_download();
+                    }
+                    None => {
+                        ui.set_status("Couldn't find an open browser tab. Open the video in your browser, then try again.".into());
+                        ui.set_status_ok(false);
+                    }
+                });
             });
         }
     });

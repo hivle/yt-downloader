@@ -43,6 +43,9 @@ jobs:
 
       - name: Build
         working-directory: rust
+        env:
+          # Baked into the app so it can tell when a newer build exists.
+          YTD_BUILD: ${{ github.run_number }}
         run: cargo build --release --locked
 
       - name: Prepare a local test video server
@@ -127,6 +130,20 @@ jobs:
           ls -la ~/Movies/YouTube/
           ls ~/Movies/YouTube/*Uber\ 50*.mp4 > /dev/null
 
+      # Opens Edge on a known page and checks "Grab from browser" can read its address.
+      - name: Grab-from-browser check (Windows)
+        if: matrix.name == 'windows'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Start-Process msedge -ArgumentList "--no-first-run","--no-default-browser-check","https://example.com/?ytd-grab-test"
+          Start-Sleep -Seconds 15
+          $p = Start-Process -FilePath rust\target\release\yt-downloader.exe -ArgumentList "--print-browser-url" -RedirectStandardOutput grab.txt -PassThru -Wait
+          $got = (Get-Content grab.txt -Raw)
+          Write-Host "Grabbed: $got"
+          Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force
+          if ($got -notmatch "example\.com") { throw "Grab from browser did not return the page address" }
+
       # ---- Package ----
       - name: Package (Windows)
         if: always() && matrix.name == 'windows'
@@ -187,10 +204,29 @@ jobs:
           pattern: out-*
           merge-multiple: true
 
-      - name: Commit screenshots
+      - name: Publish pre-release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          files=(collected/YtDownloader-rust-*)
+          if [ ${#files[@]} -lt 3 ]; then echo "Not every system built; not publishing."; exit 0; fi
+          gh release create "rust-preview-${{ github.run_number }}" "${files[@]}" \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --prerelease --latest=false \
+            --title "Rust preview ${{ github.run_number }}" \
+            --notes "Preview of the cross-platform Rust version. Not the stable app: for that, use the latest regular release."
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
+      - name: Commit screenshots and the latest build number
         run: |
           mkdir -p docs/rust
           cp collected/*.png docs/rust/ 2>/dev/null || true
+          if [ "${{ steps.release.outputs.published }}" = "true" ]; then
+            echo "${{ github.run_number }}" > docs/rust/latest.txt
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add docs/rust
@@ -198,17 +234,3 @@ jobs:
           git commit -m "Update Rust preview screenshots"
           git pull --rebase
           git push
-
-      - name: Publish pre-release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          shopt -s nullglob
-          files=(collected/YtDownloader-rust-*)
-          if [ ${#files[@]} -eq 0 ]; then echo "Nothing to publish."; exit 0; fi
-          gh release create "rust-preview-${{ github.run_number }}" "${files[@]}" \
-            --repo "${{ github.repository }}" \
-            --target "${{ github.sha }}" \
-            --prerelease --latest=false \
-            --title "Rust preview ${{ github.run_number }}" \
-            --notes "Preview of the cross-platform Rust version. Not the stable app: for that, use the latest regular release."

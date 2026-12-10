@@ -1,0 +1,111 @@
+//! Tells the user when a newer build of the app exists. Nothing here ever
+//! installs by itself: `install` only runs when the user presses the button.
+
+use std::fs;
+use std::path::PathBuf;
+
+use crate::tools;
+
+type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+pub const RELEASES_PAGE: &str = "https://github.com/hivle/yt-downloader/releases";
+
+/// A one-line text file in the repository holding the newest published build number.
+const LATEST_URL: &str =
+    "https://raw.githubusercontent.com/hivle/yt-downloader/HEAD/docs/rust/latest.txt";
+
+/// Build number baked in by the release build. Local builds have none and never
+/// report updates.
+pub fn current_build() -> Option<u64> {
+    option_env!("YTD_BUILD").and_then(|s| s.trim().parse().ok())
+}
+
+/// The newest build number, if it is newer than this one.
+pub fn newer_build() -> Res<Option<u64>> {
+    let Some(current) = current_build() else { return Ok(None) };
+    let text = tools::agent(true).get(LATEST_URL).call()?.into_string()?;
+    let latest: u64 = text.trim().parse()?;
+    Ok((latest > current).then_some(latest))
+}
+
+fn asset_name() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Some("YtDownloader-rust-windows.exe"),
+        ("linux", "x86_64") => Some("YtDownloader-rust-linux-x64.tar.gz"),
+        _ => None,
+    }
+}
+
+/// Whether this system can replace its own program file. Elsewhere (macOS app
+/// bundles, other processors) the user is sent to the download page instead.
+pub fn can_self_install() -> bool {
+    asset_name().is_some()
+}
+
+fn sibling(exe: &PathBuf, suffix: &str) -> PathBuf {
+    let mut name = exe.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    exe.with_file_name(name)
+}
+
+/// Downloads the given build and swaps it in for the running program file.
+/// The new version starts being used the next time the app is launched.
+pub fn install(build: u64) -> Res<()> {
+    let asset = asset_name().ok_or("this system can't update itself")?;
+    let exe = std::env::current_exe()?;
+    let url = format!("{RELEASES_PAGE}/download/rust-preview-{build}/{asset}");
+    let download = sibling(&exe, ".download");
+    let new = sibling(&exe, ".new");
+    let old = sibling(&exe, ".old");
+
+    let result = (|| -> Res<()> {
+        tools::download(&url, &download)?;
+        if asset.ends_with(".tar.gz") {
+            let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(&download)?));
+            let mut found = false;
+            for entry in tar.entries()? {
+                let mut entry = entry?;
+                if entry.path()?.file_name().and_then(|n| n.to_str()) == Some("yt-downloader") {
+                    std::io::copy(&mut entry, &mut fs::File::create(&new)?)?;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err("the download didn't contain the app".into());
+            }
+        } else {
+            fs::rename(&download, &new)?;
+        }
+        if fs::metadata(&new)?.len() < 1_000_000 {
+            return Err("the download looks incomplete".into());
+        }
+        tools::make_executable(&new);
+
+        // A running program can be renamed but not overwritten (on Windows), so
+        // move it aside, put the new one in place, and undo that if it fails.
+        let _ = fs::remove_file(&old);
+        fs::rename(&exe, &old)?;
+        if let Err(e) = fs::rename(&new, &exe) {
+            let _ = fs::rename(&old, &exe);
+            return Err(e.into());
+        }
+        Ok(())
+    })();
+
+    let _ = fs::remove_file(&download);
+    let _ = fs::remove_file(&new);
+    result
+}
+
+/// Removes the previous version left behind by an update.
+pub fn cleanup_after_update() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = fs::remove_file(sibling(&exe, ".old"));
+    }
+}
+
+/// Starts the (possibly just updated) program again.
+pub fn relaunch() -> std::io::Result<()> {
+    std::process::Command::new(std::env::current_exe()?).spawn().map(|_| ())
+}

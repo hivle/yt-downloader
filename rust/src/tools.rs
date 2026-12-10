@@ -71,7 +71,7 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-fn agent(follow_redirects: bool) -> ureq::Agent {
+pub(crate) fn agent(follow_redirects: bool) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .try_proxy_from_env(true)
         .redirects(if follow_redirects { 8 } else { 0 })
@@ -81,7 +81,7 @@ fn agent(follow_redirects: bool) -> ureq::Agent {
         .build()
 }
 
-fn download(url: &str, dest: &Path) -> Res<()> {
+pub(crate) fn download(url: &str, dest: &Path) -> Res<()> {
     let resp = agent(true).get(url).call()?;
     let mut file = File::create(dest)?;
     io::copy(&mut resp.into_reader(), &mut file)?;
@@ -116,12 +116,12 @@ fn younger_than(path: &Path, max_age: Duration) -> bool {
 }
 
 #[cfg(unix)]
-fn make_executable(path: &Path) {
+pub(crate) fn make_executable(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
 }
 #[cfg(not(unix))]
-fn make_executable(_path: &Path) {}
+pub(crate) fn make_executable(_path: &Path) {}
 
 fn unzip(zip_path: &Path, dest: &Path) -> Res<()> {
     let mut archive = zip::ZipArchive::new(File::open(zip_path)?)?;
