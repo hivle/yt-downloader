@@ -105,12 +105,13 @@ Hover over any icon and the bar at the bottom of the window explains it.
 - **Audio only.** The music-note icon beside the link bar switches to
   audio. The list then offers the best available audio in its original format,
   M4A without conversion, or MP3 at 320, 192 or 128 kbps.
-- **Sign in.** A switch. On: downloads run without any login, and only when a
-  site refuses a video (age-restricted, private, members-only) does the app
-  retry using the site logins saved in the browsers on your computer, your
-  default browser first. If none works, a pop-up explains what to do. Off: the
-  app never uses your browser logins.
 - **Save to.** The folder downloads go to. The folder icon changes it.
+- **Sign in.** A tick box, off to begin with. While it is off the app never
+  touches your browser logins; if a video turns out to need one
+  (age-restricted, private, members-only), a pop-up explains why and offers to
+  turn Sign in on and retry. While it is on, the app retries such videos by
+  itself using the site logins saved in the browsers on your computer, your
+  default browser first.
 
 ### Good to know
 

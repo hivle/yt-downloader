@@ -1,4 +1,4 @@
-import { LineEdit, ComboBox, ScrollView, CheckBox, TextEdit, Switch, Palette } from "std-widgets.slint";
+import { LineEdit, ComboBox, ScrollView, CheckBox, TextEdit, Palette } from "std-widgets.slint";
 
 export struct Job {
     id: int,
@@ -581,30 +581,6 @@ export component AppWindow inherits Window {
                                 }
                                 HorizontalLayout {
                                     spacing: 10px;
-                                    Caption { text: "Sign in"; width: 62px; vertical-alignment: center; }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Switch {
-                                            checked <=> root.sign-in-on;
-                                            toggled => {
-                                                root.browser-index = self.checked ? 0 : 1;
-                                                root.settings-changed();
-                                            }
-                                        }
-                                    }
-                                    Text {
-                                        text: root.sign-in-on
-                                            ? "On: uses your browser login when needed"
-                                            : "Off: never uses your browser login";
-                                        color: Theme.muted;
-                                        font-size: 12px;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                        horizontal-stretch: 1;
-                                    }
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
                                     Caption { text: "Save to"; width: 62px; vertical-alignment: center; }
                                     Rectangle {
                                         horizontal-stretch: 1;
@@ -633,6 +609,19 @@ export component AppWindow inherits Window {
                                         size: 34px;
                                         clicked => { root.open-folder(); }
                                     }
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Caption { text: "Sign in"; width: 62px; vertical-alignment: center; }
+                                    CheckBox {
+                                        text: "Use my browser login when a video needs it";
+                                        checked <=> root.sign-in-on;
+                                        toggled => {
+                                            root.browser-index = self.checked ? 0 : 1;
+                                            root.settings-changed();
+                                        }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
                                 }
                                 if root.version-text != "": HorizontalLayout {
                                     spacing: 10px;

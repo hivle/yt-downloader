@@ -998,7 +998,8 @@ fn main() -> Result<(), slint::PlatformError> {
     refresh_quality_list(&ui);
     let browsers: Vec<SharedString> = SIGN_IN.iter().map(|b| (*b).into()).collect();
     ui.set_browsers(ModelRc::new(VecModel::from(browsers)));
-    ui.set_browser_index(if settings.sign_in_auto.unwrap_or(true) { 0 } else { 1 });
+    // Off unless the user turned it on: the app asks the first time a video needs a login.
+    ui.set_browser_index(if settings.sign_in_auto.unwrap_or(false) { 0 } else { 1 });
     ui.set_save_dir(settings.save_dir.unwrap_or_else(default_save_dir).into());
     ui.set_on_top(settings.on_top.unwrap_or(false));
     ui.set_jobs(ModelRc::new(VecModel::<Job>::default()));
@@ -1304,9 +1305,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     "This video needs you to be signed in",
                     format!(
                         "{WHY}\n\nThe app can use the site login saved in a browser on this computer. \
-                         Automatic sign-in is switched off in settings."
+                         Sign in is currently off. Turning it on keeps it on for later downloads; you \
+                         can switch it off again in settings."
                     ),
-                    "Turn it on and retry",
+                    "Turn on Sign in and retry",
                 )
             } else if tried.is_empty() {
                 (
