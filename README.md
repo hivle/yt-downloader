@@ -107,7 +107,7 @@ Hover over any icon and the bar at the bottom of the window explains it.
 
 ### Settings
 
-- **Quality.** A short list: *Premium*, *Best*, *Medium* (1080p) and *Low*
+- **Quality.** A short list: *Premium* (marked "sign-in required"), *Best*, *Medium* (1080p) and *Low*
   (480p). The three-dots icon beside it switches to the full list with every
   resolution from 360p to 4K. A video that doesn't have the chosen resolution
   gets the best it offers below that.

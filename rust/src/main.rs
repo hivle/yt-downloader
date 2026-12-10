@@ -50,14 +50,14 @@ const QUALITIES: &[(&str, &str, &str, &str, bool)] = &[
 /// The three lists the window can show, as (position in QUALITIES, name).
 /// Video, short: what most people need.
 const VIDEO_SHORT: &[(usize, &str)] = &[
-    (12, "Premium"),
+    (12, "Premium · sign-in required"),
     (0, "Best"),
     (3, "Medium · 1080p"),
     (5, "Low · 480p"),
 ];
 /// Video, with "More options": every resolution.
 const VIDEO_FULL: &[(usize, &str)] = &[
-    (12, "Premium"),
+    (12, "Premium · sign-in required"),
     (0, "Best available"),
     (1, "2160p (4K)"),
     (2, "1440p"),
