@@ -178,8 +178,8 @@ table above. On Linux, also delete
 
 ## Publishing a new version
 
-Pushing code only builds and tests it; nothing is published. A new version
-goes out when a tag is created whose name is `v` and a whole number higher
+Pushing code does nothing on GitHub: no build, no release. A new version is
+built, tested and published when a tag is created whose name is `v` and a whole number higher
 than the last version, for example `v26`:
 
 - On GitHub: **Releases → Draft a new release → Choose a tag**, type `v26`,
@@ -189,6 +189,9 @@ than the last version, for example `v26`:
 
 Installed copies of the app then show their "newer version" reminder. If the
 build fails on any system, nothing is published.
+
+To check the code without publishing, open the **Actions** tab on GitHub,
+choose **Build and release** and press **Run workflow**.
 
 ## Build it yourself
 

@@ -3,15 +3,12 @@ name: Build and release
 # Builds the app for Windows, macOS and Linux, runs a small test download on
 # each, and saves a screenshot per system to docs/rust/.
 #
-# A push to the branch only builds and tests. A new version is published only
-# when a tag like v26 is created: "v" and a whole number, higher than the last.
+# Nothing runs on an ordinary push. A new version is built, tested and
+# published when a tag like v26 is created: "v" and a whole number, higher
+# than the last. "Run workflow" on the Actions page builds and tests without
+# publishing.
 on:
   push:
-    branches:
-      - claude/youtube-video-downloader-DLaUD
-    paths:
-      - 'rust/**'
-      - '.github/workflows/rust.yml'
     tags:
       - 'v*'
   workflow_dispatch:
