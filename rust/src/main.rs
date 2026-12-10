@@ -1201,8 +1201,20 @@ fn main() -> Result<(), slint::PlatformError> {
         move || {
             let Some(ui) = weak.upgrade() else { return };
             if has_tray {
-                shared.window_hidden.store(true, Ordering::Relaxed);
-                ui.window().with_winit_window(|w| w.set_visible(false));
+                // Say where the window is going, then hide it a moment later.
+                if !ui.get_toast().is_empty() {
+                    return; // already on its way to the tray
+                }
+                ui.set_toast("Still running in the system tray.\nClick the tray icon to open it again.".into());
+                let weak = weak.clone();
+                let shared = shared.clone();
+                slint::Timer::single_shot(Duration::from_millis(1400), move || {
+                    if let Some(ui) = weak.upgrade() {
+                        shared.window_hidden.store(true, Ordering::Relaxed);
+                        ui.window().with_winit_window(|w| w.set_visible(false));
+                        ui.set_toast("".into());
+                    }
+                });
             } else {
                 ui.window().set_minimized(true);
             }
