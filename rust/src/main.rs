@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod browser;
+#[cfg(target_os = "linux")]
+mod linux;
 mod tools;
 #[cfg(any(windows, target_os = "macos"))]
 mod tray;
@@ -684,6 +686,13 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     let ui = AppWindow::new()?;
+    // Linux: give the window an identity and register a launcher with the app's
+    // icon, so the dock, taskbar and app menu show it instead of a generic one.
+    #[cfg(target_os = "linux")]
+    {
+        let _ = slint::set_xdg_app_id(linux::APP_ID);
+        linux::install_launcher();
+    }
     ui.set_custom_frame(!cfg!(target_os = "macos"));
     ui.set_mac_titlebar(cfg!(target_os = "macos"));
     let settings = load_settings();

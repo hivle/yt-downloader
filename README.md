@@ -51,6 +51,12 @@ Intel Macs don't have a ready-made download yet. See *Build it yourself* below.
 If your system already has `ffmpeg` installed, the app uses that copy and
 skips its own download.
 
+The first time it runs, the app adds itself to your applications menu with its
+icon, so your dock and taskbar show the logo. The program file itself will still
+show a generic icon in the file manager, because Linux program files can't carry
+one. If you move the program, run it once from the new place and the menu entry
+follows.
+
 ## Using it
 
 1. **Give it a link.** Paste a video link into the box (the clipboard icon
@@ -115,7 +121,9 @@ Hover over any icon and the bar at the bottom of the window explains it.
 | Downloads (default) | `Videos\YouTube` | `~/Movies/YouTube` | `~/Videos/YouTube` |
 | yt-dlp, ffmpeg, settings, log | `%LOCALAPPDATA%\YtDownloader` | `~/Library/Application Support/YtDownloader` | `~/.local/share/YtDownloader` |
 
-To remove the app completely, delete the app file and that second folder.
+To remove the app completely, delete the app file and that second folder. On
+Linux, also delete `~/.local/share/applications/yt-downloader.desktop` and
+`~/.local/share/icons/hicolor/256x256/apps/yt-downloader.png`.
 
 ## Build it yourself
 
