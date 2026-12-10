@@ -983,8 +983,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     let also_delete = ui.get_dialog_checked();
                     let mut failed = 0;
                     for file in files.iter().filter(|f| also_delete && f.exists()) {
-                        match trash::delete(file) {
-                            Ok(()) => append_log(&ui, &format!("Moved to the recycle bin: {}", file.display())),
+                        // Permanent: the file does not go to the recycle bin.
+                        match std::fs::remove_file(file) {
+                            Ok(()) => append_log(&ui, &format!("Deleted: {}", file.display())),
                             Err(e) => {
                                 failed += 1;
                                 append_log(&ui, &format!("Couldn't delete {}: {e}", file.display()));
@@ -1035,9 +1036,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     shared.files.lock().unwrap().remove(&id);
                     jobs.remove(row);
                 } else if existing == 1 {
-                    ask_about = Some("Also delete the file (moves it to the recycle bin)".to_string());
+                    ask_about = Some("Also delete the file permanently".to_string());
                 } else {
-                    ask_about = Some(format!("Also delete its {existing} files (moves them to the recycle bin)"));
+                    ask_about = Some(format!("Also delete its {existing} files permanently"));
                 }
             });
             if let Some(label) = ask_about {
@@ -1046,7 +1047,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 *pending.borrow_mut() = Some(Pending::Remove(id));
                 ui.set_dialog_title("Remove this download from the list?".into());
-                ui.set_dialog_text("".into());
+                ui.set_dialog_text("Deleted files do not go to the recycle bin and cannot be recovered.".into());
                 ui.set_dialog_check_label(label.into());
                 ui.set_dialog_checked(false);
                 ui.set_dialog_primary("Remove".into());

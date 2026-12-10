@@ -71,7 +71,7 @@ Hover over any icon and the bar at the bottom of the window explains it.
 | Top right | Arrows pointing inward | Mini mode: a small strip that stays on top |
 | Next to the link box | Clipboard | Pastes a link |
 | Next to the link box | Sliders | Opens settings |
-| On a finished download | Cross | Removes it from the list. It asks first, with a tick box to also move the file to the recycle bin |
+| On a finished download | Cross | Removes it from the list. It asks first, with a tick box to also delete the file. That delete is permanent: the file does not go to the recycle bin |
 | On a running download | Square | Cancels it |
 
 ### Settings

@@ -15,6 +15,12 @@ on:
 permissions:
   contents: write
 
+# One release at a time. Overlapping runs used to collide when committing
+# their screenshots, which left the "latest build" number out of date.
+concurrency:
+  group: build-and-release
+  cancel-in-progress: false
+
 jobs:
   build:
     strategy:
@@ -226,15 +232,29 @@ jobs:
 
       - name: Commit screenshots and the latest build number
         run: |
-          mkdir -p docs/rust
-          cp collected/*.png docs/rust/ 2>/dev/null || true
-          if [ "${{ steps.release.outputs.published }}" = "true" ]; then
-            echo "${{ github.run_number }}" > docs/rust/latest.txt
-          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/rust
-          if git diff --cached --quiet; then echo "No screenshot changes."; exit 0; fi
-          git commit -m "Update Rust preview screenshots"
-          git pull --rebase
-          git push
+          BRANCH="${{ github.ref_name }}"
+          # Start from the branch as it is now, add our files, push. If someone
+          # else pushed in between, start again from the new state.
+          for attempt in 1 2 3 4; do
+            git fetch origin "$BRANCH"
+            git reset --hard "origin/$BRANCH"
+            mkdir -p docs/rust
+            cp collected/*.png docs/rust/ 2>/dev/null || true
+            if [ "${{ steps.release.outputs.published }}" = "true" ]; then
+              # Never move the number backwards.
+              current=$(cat docs/rust/latest.txt 2>/dev/null || echo 0)
+              if [ "${{ github.run_number }}" -gt "$current" ]; then
+                echo "${{ github.run_number }}" > docs/rust/latest.txt
+              fi
+            fi
+            git add docs/rust
+            if git diff --cached --quiet; then echo "Nothing to commit."; exit 0; fi
+            git commit -m "Update screenshots and latest build number"
+            if git push origin "HEAD:$BRANCH"; then exit 0; fi
+            echo "Push was rejected; retrying ($attempt)."
+            sleep 5
+          done
+          echo "Could not push after several attempts."
+          exit 1
