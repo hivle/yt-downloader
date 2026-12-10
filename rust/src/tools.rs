@@ -348,7 +348,7 @@ fn browser_from_id(id: &str) -> Option<&'static str> {
     .map(|(_, name)| *name)
 }
 
-fn command_output(program: &str, args: &[&str]) -> Option<String> {
+pub(crate) fn command_output(program: &str, args: &[&str]) -> Option<String> {
     let mut cmd = std::process::Command::new(program);
     cmd.args(args).stdin(std::process::Stdio::null());
     #[cfg(windows)]

@@ -42,6 +42,8 @@ global Icons {
     out property <string> minimize: "M 6.5 12 L 17.5 12";
     out property <string> maximize: "M 6.5 6.5 L 17.5 6.5 L 17.5 17.5 L 6.5 17.5 Z";
     out property <string> sliders: "M 4 7 L 10 7 M 14 7 L 20 7 M 10 5 L 14 5 L 14 9 L 10 9 Z M 4 17 L 8 17 M 12 17 L 20 17 M 8 15 L 12 15 L 12 19 L 8 19 Z";
+    out property <string> more: "M 6.4 12 A 1.4 1.4 0 1 1 3.6 12 A 1.4 1.4 0 1 1 6.4 12 Z M 13.4 12 A 1.4 1.4 0 1 1 10.6 12 A 1.4 1.4 0 1 1 13.4 12 Z M 20.4 12 A 1.4 1.4 0 1 1 17.6 12 A 1.4 1.4 0 1 1 20.4 12 Z";
+    out property <string> note: "M 9 17.5 A 2.5 2.5 0 1 1 4 17.5 A 2.5 2.5 0 1 1 9 17.5 Z M 9 17.5 L 9 6 L 19 4 L 19 15.5 M 19 15.5 A 2.5 2.5 0 1 1 14 15.5 A 2.5 2.5 0 1 1 19 15.5 Z M 9 9.5 L 19 7.5";
     out property <string> browser: "M 3.5 5 L 20.5 5 L 20.5 19 L 3.5 19 Z M 3.5 9 L 20.5 9 M 6 7 L 6.5 7 M 8.5 7 L 9 7";
 }
 
@@ -259,6 +261,14 @@ export component AppWindow inherits Window {
 
     // Quality, sign-in and save folder live behind the settings icon.
     in-out property <bool> show-settings;
+    // Quality list. The music note switches it between video and audio; for
+    // video, a short list by default and every resolution when ticked.
+    in-out property <bool> audio-mode;
+    in-out property <int> video-quality;   // remembered choice per mode (a position
+    in-out property <int> audio-quality;   // in the app's quality table)
+    in-out property <bool> show-all-qualities;
+    in property <string> quality-note;   // extra line under the list (empty = hidden)
+    callback qualities-mode-changed();
     in property <string> version-text;   // shown inside settings, not in the status bar
 
     // New-version reminder (empty text = hidden).
@@ -294,7 +304,8 @@ export component AppWindow inherits Window {
     callback browse();
     callback open-folder();
     callback job-action(int);
-    callback sign-in-needed(int);   // a download failed because the site wants a login
+    callback sign-in-needed(int);
+    callback premium-unavailable(int);  // Premium was chosen but no signed-in Premium account was found   // a download failed because the site wants a login
     callback clear-finished();
     callback settings-changed();
     callback dialog-result(int);   // 0 = cancel, 1 = primary, 2 = secondary
@@ -514,7 +525,7 @@ export component AppWindow inherits Window {
                                 spacing: 8px;
                                 HorizontalLayout {
                                     spacing: 10px;
-                                    Caption { text: "Quality"; width: 62px; vertical-alignment: center; }
+                                    Caption { text: root.audio-mode ? "Audio" : "Quality"; width: 62px; vertical-alignment: center; }
                                     ComboBox {
                                         horizontal-stretch: 1;
                                         height: 32px;
@@ -522,6 +533,30 @@ export component AppWindow inherits Window {
                                         current-index <=> root.quality-index;
                                         selected => { root.settings-changed(); }
                                     }
+                                    audio-btn := IconBtn {
+                                        icon: Icons.note;
+                                        size: 32px;
+                                        active: root.audio-mode;
+                                        clicked => {
+                                            root.audio-mode = !root.audio-mode;
+                                            root.qualities-mode-changed();
+                                        }
+                                    }
+                                    more-btn := IconBtn {
+                                        icon: Icons.more;
+                                        size: 32px;
+                                        active: root.show-all-qualities;
+                                        shown: !root.audio-mode;
+                                        clicked => {
+                                            root.show-all-qualities = !root.show-all-qualities;
+                                            root.qualities-mode-changed();
+                                        }
+                                    }
+                                }
+                                if root.quality-note != "": HorizontalLayout {
+                                    spacing: 10px;
+                                    Caption { text: ""; width: 62px; }
+                                    Caption { text: root.quality-note; horizontal-stretch: 1; overflow: elide; }
                                 }
                                 HorizontalLayout {
                                     spacing: 10px;
@@ -580,8 +615,8 @@ export component AppWindow inherits Window {
             HorizontalLayout {
                 spacing: 8px;
                 Btn {
-                    text: "Download";
-                    icon: Icons.download;
+                    text: root.audio-mode ? "Download audio" : "Download";
+                    icon: root.audio-mode ? Icons.note : Icons.download;
                     primary: true;
                     height: 42px;
                     font-size: 14px;
@@ -662,6 +697,8 @@ export component AppWindow inherits Window {
                 height: 30px;
                 property <string> hint: root.header-hint != "" ? root.header-hint
                     : paste.hovered ? "Paste a link from the clipboard"
+                    : audio-btn.hovered ? (root.audio-mode ? "Audio only is on. Click to go back to video" : "Audio only: download just the sound")
+                    : more-btn.hovered ? (root.show-all-qualities ? "Showing every resolution. Click for the short list" : "More options: show every resolution")
                     : gear.hovered ? "Settings: " + root.qualities[root.quality-index] + " · " + root.browsers[root.browser-index]
                     : change.hovered ? "Choose where downloads are saved"
                     : open.hovered ? "Open the save folder"

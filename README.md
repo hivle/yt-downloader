@@ -77,13 +77,24 @@ Hover over any icon and the bar at the bottom of the window explains it.
 | Top right | Arrows pointing inward | Mini mode: a small strip that stays on top |
 | Next to the link box | Clipboard | Pastes a link |
 | Next to the link box | Sliders | Opens settings |
+| In settings, by the quality list | Music note | Audio only, on or off |
+| In settings, by the quality list | Three dots | Short quality list or every resolution |
 | On a finished download | Cross | Removes it from the list. It asks first, with a tick box to also delete the file. That delete is permanent: the file does not go to the recycle bin |
 | On a running download | Square | Cancels it |
 
 ### Settings
 
-- **Quality.** Video from 360p up to the best available, or audio only: best
-  original quality, M4A, or MP3 at 320, 192 or 128 kbps.
+- **Quality.** A short list: *Premium*, *Best*, *Medium* (1080p) and *Low*
+  (480p). The three-dots icon beside it switches to the full list with every
+  resolution from 360p to 4K. A video that doesn't have the chosen resolution
+  gets the best it offers below that.
+- **Premium** takes the highest resolution and, where YouTube has one, the
+  sharper version it keeps for Premium members. It requires being signed in to
+  a YouTube Premium account in your browser. If the app finds no such login it
+  stops and explains why, and offers the best regular quality instead.
+- **Audio only.** The music-note icon beside the quality list switches to
+  audio. The list then offers the best available audio in its original format,
+  M4A without conversion, or MP3 at 320, 192 or 128 kbps.
 - **Sign in.** *Automatic* or *Off*. With Automatic, downloads run without any
   login, and only when a site refuses a video (age-restricted, private,
   members-only) does the app retry using the site logins saved in the browsers

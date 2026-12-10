@@ -28,21 +28,101 @@ slint::include_modules!();
 const INFO_PREFIX: &str = "YTDL_INFO::";
 const FILE_PREFIX: &str = "YTDL_FILE::";
 
-/// (label, video height or "" for best, audio format or "", MP3 bitrate or "")
-const QUALITIES: &[(&str, &str, &str, &str)] = &[
-    ("Video – best available", "", "", ""),
-    ("Video – 2160p (4K)", "2160", "", ""),
-    ("Video – 1440p", "1440", "", ""),
-    ("Video – 1080p", "1080", "", ""),
-    ("Video – 720p", "720", "", ""),
-    ("Video – 480p", "480", "", ""),
-    ("Video – 360p", "360", "", ""),
-    ("Audio – best quality (original format)", "", "best", ""),
-    ("Audio – M4A (fast, no conversion)", "", "m4a", ""),
-    ("Audio – MP3 320 kbps", "", "mp3", "320K"),
-    ("Audio – MP3 192 kbps", "", "mp3", "192K"),
-    ("Audio – MP3 128 kbps", "", "mp3", "128K"),
+/// (label, video height or "" for best, audio format or "", MP3 bitrate or "",
+/// whether this is the higher-bitrate 1080p that YouTube gives Premium members).
+/// Settings store a position in this list, so new entries go at the end.
+const QUALITIES: &[(&str, &str, &str, &str, bool)] = &[
+    ("Video – best available", "", "", "", false),
+    ("Video – 2160p (4K)", "2160", "", "", false),
+    ("Video – 1440p", "1440", "", "", false),
+    ("Video – 1080p", "1080", "", "", false),
+    ("Video – 720p", "720", "", "", false),
+    ("Video – 480p", "480", "", "", false),
+    ("Video – 360p", "360", "", "", false),
+    ("Audio – best quality (original format)", "", "best", "", false),
+    ("Audio – M4A (fast, no conversion)", "", "m4a", "", false),
+    ("Audio – MP3 320 kbps", "", "mp3", "320K", false),
+    ("Audio – MP3 192 kbps", "", "mp3", "192K", false),
+    ("Audio – MP3 128 kbps", "", "mp3", "128K", false),
+    ("Video – Premium", "", "", "", true),
 ];
+/// The three lists the window can show, as (position in QUALITIES, name).
+/// Video, short: what most people need.
+const VIDEO_SHORT: &[(usize, &str)] = &[
+    (12, "Premium"),
+    (0, "Best"),
+    (3, "Medium · 1080p"),
+    (5, "Low · 480p"),
+];
+/// Video, with "More options": every resolution.
+const VIDEO_FULL: &[(usize, &str)] = &[
+    (12, "Premium"),
+    (0, "Best available"),
+    (1, "2160p (4K)"),
+    (2, "1440p"),
+    (3, "1080p"),
+    (4, "720p"),
+    (5, "480p"),
+    (6, "360p"),
+];
+/// Audio only (music note lit), with the exact quality of each choice.
+const AUDIO: &[(usize, &str)] = &[
+    (7, "Best available (original format)"),
+    (8, "M4A (no conversion)"),
+    (9, "MP3 320 kbps"),
+    (10, "MP3 192 kbps"),
+    (11, "MP3 128 kbps"),
+];
+const DEFAULT_AUDIO: usize = 8;
+const PREMIUM_NOTE: &str = "Requires sign-in and YouTube Premium";
+
+fn is_audio(quality: usize) -> bool {
+    !QUALITIES[quality].2.is_empty()
+}
+
+fn quality_view(audio: bool, full: bool) -> &'static [(usize, &'static str)] {
+    match (audio, full) {
+        (true, _) => AUDIO,
+        (false, true) => VIDEO_FULL,
+        (false, false) => VIDEO_SHORT,
+    }
+}
+
+/// Position in QUALITIES of the entry selected in the window's list.
+fn selected_quality(ui: &AppWindow) -> usize {
+    let view = quality_view(ui.get_audio_mode(), ui.get_show_all_qualities());
+    view[(ui.get_quality_index().max(0) as usize).min(view.len() - 1)].0
+}
+
+/// Fills the list for the current mode (video or audio; short or full) and
+/// selects the remembered choice for that mode.
+fn refresh_quality_list(ui: &AppWindow) {
+    let audio = ui.get_audio_mode();
+    let view = quality_view(audio, ui.get_show_all_qualities());
+    let wanted = if audio { ui.get_audio_quality() } else { ui.get_video_quality() } as usize;
+    let fallback = if audio { DEFAULT_AUDIO } else { DEFAULT_QUALITY };
+    let index = view
+        .iter()
+        .position(|q| q.0 == wanted)
+        .or_else(|| view.iter().position(|q| q.0 == fallback))
+        .unwrap_or(0);
+    let labels: Vec<SharedString> = view.iter().map(|q| q.1.into()).collect();
+    ui.set_qualities(ModelRc::new(VecModel::from(labels)));
+    ui.set_quality_index(index as i32);
+    remember_selection(ui);
+}
+
+/// Records the list's current selection as the choice for the current mode.
+fn remember_selection(ui: &AppWindow) {
+    let quality = selected_quality(ui);
+    if ui.get_audio_mode() {
+        ui.set_audio_quality(quality as i32);
+    } else {
+        ui.set_video_quality(quality as i32);
+    }
+    ui.set_quality_note(if QUALITIES[quality].4 { PREMIUM_NOTE } else { "" }.into());
+}
+
 /// Index into QUALITIES: 1080p. A video without 1080p gets the best it has below that.
 const DEFAULT_QUALITY: usize = 3;
 /// The default used to be 480p (index 5).
@@ -59,6 +139,12 @@ struct Settings {
     sign_in_auto: Option<bool>,
     /// Bumped when a default changes, so the old default can be moved along once.
     defaults_version: Option<u32>,
+    /// Show every resolution instead of the short list.
+    more_qualities: Option<bool>,
+    /// The audio choice (a position in QUALITIES), kept separately from the video one.
+    audio_quality: Option<usize>,
+    /// Whether "audio only" (the music note) is switched on.
+    audio_mode: Option<bool>,
     on_top: Option<bool>,
 }
 
@@ -87,9 +173,12 @@ fn load_settings() -> Settings {
 fn save_settings(ui: &AppWindow) {
     let s = Settings {
         save_dir: Some(ui.get_save_dir().to_string()),
-        quality: Some(ui.get_quality_index().max(0) as usize),
+        quality: Some(ui.get_video_quality().max(0) as usize),
+        audio_quality: Some(ui.get_audio_quality().max(0) as usize),
+        audio_mode: Some(ui.get_audio_mode()),
         sign_in_auto: Some(ui.get_browser_index() == 0),
         defaults_version: Some(1),
+        more_qualities: Some(ui.get_show_all_qualities()),
         on_top: Some(ui.get_on_top()),
     };
     let _ = std::fs::create_dir_all(tools::app_dir());
@@ -114,6 +203,11 @@ struct Request {
     height: String,
     audio: String,
     audio_quality: String,
+    /// Take the best resolution and, at that resolution, the higher-bitrate
+    /// version YouTube keeps for Premium members when there is one.
+    premium: bool,
+    /// Mark the file name as Premium (set once a check confirmed it is).
+    premium_name: bool,
     playlist: bool,
     /// Browser whose saved login this attempt uses, if any.
     browser: Option<String>,
@@ -129,6 +223,11 @@ struct Shared {
     cancelled: Mutex<HashSet<i32>>,
     running: Mutex<HashMap<i32, u32>>, // job id -> process id
     files: Mutex<HashMap<i32, Vec<PathBuf>>>, // job id -> files it saved
+    /// Premium downloads that were stopped because no signed-in Premium account
+    /// was found. Value: the request, why (see PremiumBlock), and browsers checked.
+    premium_blocked: Mutex<HashMap<i32, (Request, PremiumBlock, Vec<String>)>>,
+    /// Extra words for the "Done" line, e.g. which quality was actually obtained.
+    notes: Mutex<HashMap<i32, String>>,
     /// Downloads that failed because the site wanted a login, kept so they can be retried.
     /// Value: the request, and the browsers whose logins were already tried.
     needs_sign_in: Mutex<HashMap<i32, (Request, Vec<String>)>>,
@@ -253,10 +352,40 @@ fn refresh_summary(ui: &AppWindow) {
 /// yt-dlp and left out when the site doesn't report one; MP3 gets its bitrate.
 fn quality_suffix(req: &Request) -> String {
     match req.audio.as_str() {
+        "" if req.premium_name => "%(height& {}p|)s premium".to_string(),
         "" => "%(height& {}p|)s".to_string(),
         "mp3" if !req.audio_quality.is_empty() => format!(" {}", req.audio_quality.to_lowercase()),
         _ => String::new(),
     }
+}
+
+const PREMIUM_SORT: &str = "res,fps,source";
+
+/// Asks yt-dlp which version it would pick for this video with the given browser
+/// login, without downloading, and whether that is a Premium-only one.
+fn premium_offered(req: &Request, browser: &str) -> bool {
+    let Some(ytdlp) = tools::ytdlp_path() else { return false };
+    tools::command_output(
+        &ytdlp.to_string_lossy(),
+        &[
+            "--no-warnings",
+            "--encoding",
+            "utf-8",
+            "--no-playlist",
+            "--skip-download",
+            "-f",
+            "bestvideo*+bestaudio/best",
+            "-S",
+            PREMIUM_SORT,
+            "--print",
+            "%(format_note)s",
+            "--cookies-from-browser",
+            browser,
+            &req.url,
+        ],
+    )
+    .map(|out| out.contains("Premium"))
+    .unwrap_or(false)
 }
 
 fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
@@ -320,6 +449,11 @@ fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
         }
         // Keep whatever the site serves (usually Opus): best quality, no re-encoding.
         "best" => args.push("-x".into()),
+        // Resolution first, then frame rate, then "source", which is how yt-dlp
+        // ranks YouTube's Premium-only version above the regular one.
+        _ if req.premium && ffmpeg.is_some() => {
+            args.extend(["-S", PREMIUM_SORT, "--merge-output-format", "mp4"].map(String::from))
+        }
         _ if ffmpeg.is_some() => {
             // Prefer H.264/AAC at the chosen resolution: plays smoothly on weak hardware.
             args.extend(["-S", "res,vcodec:h264,acodec:aac", "--merge-output-format", "mp4"].map(String::from))
@@ -338,11 +472,26 @@ fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
     args
 }
 
+/// Why a Premium download couldn't go ahead.
+#[derive(Clone, Copy, PartialEq)]
+enum PremiumBlock {
+    /// Sign in is switched off in settings.
+    SignInOff,
+    /// No browser with a saved login exists on this computer.
+    NoBrowser,
+    /// Logins were checked and none produced a Premium version.
+    NotOffered,
+}
+
+const PREMIUM_BLOCKED_MESSAGE: &str = "Premium quality needs a signed-in YouTube Premium account";
+
 enum Pending {
     Download(Request),
     /// Removing a finished download from the list; a tick box decides whether
     /// its file is deleted too.
     Remove(i32),
+    /// A Premium download that was stopped; the answer decides what happens instead.
+    PremiumUnavailable { id: i32, req: Request, block: PremiumBlock },
     /// A download that failed because the site wants a login; answering yes retries it.
     SignIn { id: i32, req: Request },
 }
@@ -380,13 +529,17 @@ fn run_job(weak: Weak<AppWindow>, shared: Arc<Shared>, id: i32, req: Request) {
     shared.running.lock().unwrap().remove(&id);
     shared.cancelled.lock().unwrap().remove(&id);
     let has_file = shared.files.lock().unwrap().get(&id).map(|f| !f.is_empty()).unwrap_or(false);
+    let note = shared.notes.lock().unwrap().remove(&id);
     update_job(&weak, id, move |job| {
         job.active = false;
         job.has_file = has_file;
         match outcome {
             Outcome::Done => {
                 job.progress = 1.0;
-                job.status = "Done".into();
+                job.status = match note {
+                    Some(note) => format!("Done · {note}").into(),
+                    None => "Done".into(),
+                };
             }
             Outcome::Cancelled => job.status = "Cancelled".into(),
             Outcome::Failed(msg) => {
@@ -397,6 +550,9 @@ fn run_job(weak: Weak<AppWindow>, shared: Arc<Shared>, id: i32, req: Request) {
     });
     if ask_sign_in {
         let _ = weak.upgrade_in_event_loop(move |ui| ui.invoke_sign_in_needed(id));
+    }
+    if shared.premium_blocked.lock().unwrap().contains_key(&id) {
+        let _ = weak.upgrade_in_event_loop(move |ui| ui.invoke_premium_unavailable(id));
     }
 }
 
@@ -432,7 +588,70 @@ fn run_job_inner(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Re
         }
         *free -= 1;
     }
-    let mut outcome = download(weak, shared, id, req);
+    // Premium quality only exists for a signed-in Premium account, so it needs a
+    // browser login from the start. For each login, check whether YouTube offers
+    // a Premium version; if one does, download with it. Otherwise download the
+    // best regular quality and say so on the row.
+    let mut regular = req.clone();
+    regular.premium = false;
+    let mut premium_result: Option<Outcome> = None;
+    if req.premium {
+        let mut checked: Vec<String> = Vec::new();
+        let block = if !req.auto_sign_in {
+            PremiumBlock::SignInOff
+        } else {
+            let browsers = tools::installed_browsers();
+            checked = browsers.iter().map(|b| b.to_string()).collect();
+            for browser in &browsers {
+                if shared.is_cancelled(id) {
+                    premium_result = Some(Outcome::Cancelled);
+                    break;
+                }
+                let name = browser.to_string();
+                update_job(weak, id, move |j| {
+                    j.status = format!("Checking for Premium quality with your {name} login…").into();
+                });
+                // A playlist can't be checked video by video up front, so it is
+                // simply downloaded signed in, without the Premium file name.
+                let confirmed = !req.playlist && premium_offered(req, browser);
+                if !confirmed && !req.playlist {
+                    continue;
+                }
+                let mut attempt = req.clone();
+                attempt.browser = Some(browser.to_string());
+                attempt.premium_name = confirmed;
+                match download(weak, shared, id, &attempt) {
+                    Outcome::Failed(_) => {}
+                    Outcome::Done => {
+                        let note = if confirmed { "Premium quality".to_string() } else { format!("signed in with {browser}") };
+                        shared.notes.lock().unwrap().insert(id, note);
+                        premium_result = Some(Outcome::Done);
+                        break;
+                    }
+                    Outcome::Cancelled => {
+                        premium_result = Some(Outcome::Cancelled);
+                        break;
+                    }
+                }
+            }
+            if browsers.is_empty() {
+                PremiumBlock::NoBrowser
+            } else {
+                PremiumBlock::NotOffered
+            }
+        };
+        if premium_result.is_none() {
+            // Don't quietly download something else: stop, and let a message
+            // explain why and offer the regular best quality instead.
+            shared.premium_blocked.lock().unwrap().insert(id, (req.clone(), block, checked));
+            premium_result = Some(Outcome::Failed(PREMIUM_BLOCKED_MESSAGE.into()));
+        }
+    }
+    let req = &regular;
+    let mut outcome = match premium_result {
+        Some(result) => result,
+        None => download(weak, shared, id, req),
+    };
 
     // The site wants a login. With automatic sign-in, retry with each browser
     // login found on this computer until one works.
@@ -738,6 +957,8 @@ fn main() -> Result<(), slint::PlatformError> {
         cancelled: Mutex::new(HashSet::new()),
         running: Mutex::new(HashMap::new()),
         files: Mutex::new(HashMap::new()),
+        premium_blocked: Mutex::new(HashMap::new()),
+        notes: Mutex::new(HashMap::new()),
         needs_sign_in: Mutex::new(HashMap::new()),
         // On macOS, asking a browser for its address shows a permission prompt,
         // so only start watching there after the user has pressed Grab once.
@@ -745,9 +966,23 @@ fn main() -> Result<(), slint::PlatformError> {
         window_hidden: AtomicBool::new(false),
     });
 
-    let labels: Vec<SharedString> = QUALITIES.iter().map(|q| q.0.into()).collect();
-    ui.set_qualities(ModelRc::new(VecModel::from(labels)));
-    ui.set_quality_index(starting_quality(&settings) as i32);
+    // Earlier versions kept video and audio in one list, so a saved choice may be
+    // an audio one: that then becomes the audio choice with audio switched on.
+    let saved = starting_quality(&settings);
+    let (video, legacy_audio) = if is_audio(saved) { (DEFAULT_QUALITY, Some(saved)) } else { (saved, None) };
+    let audio = settings
+        .audio_quality
+        .filter(|&q| q < QUALITIES.len() && is_audio(q))
+        .or(legacy_audio)
+        .unwrap_or(DEFAULT_AUDIO);
+    ui.set_video_quality(video as i32);
+    ui.set_audio_quality(audio as i32);
+    ui.set_audio_mode(settings.audio_mode.unwrap_or(legacy_audio.is_some()));
+    // Start in the short list unless the saved video choice only exists in the full one.
+    ui.set_show_all_qualities(
+        settings.more_qualities.unwrap_or(false) || !VIDEO_SHORT.iter().any(|q| q.0 == video),
+    );
+    refresh_quality_list(&ui);
     let browsers: Vec<SharedString> = SIGN_IN.iter().map(|b| (*b).into()).collect();
     ui.set_browsers(ModelRc::new(VecModel::from(browsers)));
     ui.set_browser_index(if settings.sign_in_auto.unwrap_or(true) { 0 } else { 1 });
@@ -891,13 +1126,15 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_status_ok(false);
                 return;
             };
-            let q = QUALITIES[(ui.get_quality_index().max(0) as usize).min(QUALITIES.len() - 1)];
+            let q = QUALITIES[selected_quality(&ui)];
             let mut req = Request {
                 url: url.clone(),
                 out_dir: ui.get_save_dir().to_string(),
                 height: q.1.to_string(),
                 audio: q.2.to_string(),
                 audio_quality: q.3.to_string(),
+                premium: q.4,
+                premium_name: false,
                 playlist: false,
                 browser: None,
                 auto_sign_in: ui.get_browser_index() == 0,
@@ -928,6 +1165,57 @@ fn main() -> Result<(), slint::PlatformError> {
             } else {
                 start_job(req);
             }
+        }
+    });
+
+    ui.on_premium_unavailable({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        let pending = pending.clone();
+        let set_mini = set_mini.clone();
+        move |id| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some((req, block, checked)) = shared.premium_blocked.lock().unwrap().remove(&id) else { return };
+            if ui.get_dialog_visible() {
+                return; // another question is open; the row still shows why it stopped
+            }
+            set_mini(false);
+
+            const WHY: &str = "YouTube only offers Premium quality to an account that is signed in and has \
+                               YouTube Premium.";
+            let (text, primary, secondary) = match block {
+                PremiumBlock::SignInOff => (
+                    format!("{WHY}\n\nSign in is switched off in settings, so the app didn't look for your login."),
+                    "Turn on Sign in and retry",
+                    "Download best available instead",
+                ),
+                PremiumBlock::NoBrowser => (
+                    format!(
+                        "{WHY}\n\nThe app found no browser login on this computer. Sign in to YouTube with \
+                         your Premium account in your browser, then download again."
+                    ),
+                    "Download best available instead",
+                    "",
+                ),
+                PremiumBlock::NotOffered => (
+                    format!(
+                        "{WHY}\n\nThe app checked your logins in {} and none gave a Premium version. Either \
+                         you aren't signed in to a Premium account there, or this video has no Premium \
+                         version. Sign in to YouTube with your Premium account in your browser, then \
+                         download again.",
+                        checked.join(", ")
+                    ),
+                    "Download best available instead",
+                    "",
+                ),
+            };
+            *pending.borrow_mut() = Some(Pending::PremiumUnavailable { id, req, block });
+            ui.set_dialog_title("Premium quality isn't available".into());
+            ui.set_dialog_text(text.into());
+            ui.set_dialog_primary(primary.into());
+            ui.set_dialog_secondary(secondary.into());
+            ui.set_dialog_check_label("".into());
+            ui.set_dialog_visible(true);
         }
     });
 
@@ -1001,6 +1289,24 @@ fn main() -> Result<(), slint::PlatformError> {
                         1 => req.playlist = true,
                         2 => req.playlist = false,
                         _ => return,
+                    }
+                    start_job(req);
+                }
+                Some(Pending::PremiumUnavailable { id, mut req, block }) if choice != 0 => {
+                    // Either way the stopped row goes and a new download starts.
+                    with_jobs(&ui, |jobs| {
+                        if let Some(row) = (0..jobs.row_count()).find(|&i| jobs.row_data(i).map(|j| j.id) == Some(id)) {
+                            jobs.remove(row);
+                        }
+                    });
+                    if choice == 1 && block == PremiumBlock::SignInOff {
+                        // Turn Sign in on and try for Premium again.
+                        ui.set_browser_index(0);
+                        save_settings(&ui);
+                        req.auto_sign_in = true;
+                    } else {
+                        // Best regular quality instead.
+                        req.premium = false;
                     }
                     start_job(req);
                 }
@@ -1194,6 +1500,18 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak();
         move || {
             if let Some(ui) = weak.upgrade() {
+                remember_selection(&ui);
+                save_settings(&ui);
+            }
+        }
+    });
+    // "More options" ticked or unticked, or the music note pressed: swap the
+    // list, restoring the choice remembered for that mode.
+    ui.on_qualities_mode_changed({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                refresh_quality_list(&ui);
                 save_settings(&ui);
             }
         }
@@ -1405,6 +1723,8 @@ mod tests {
             height: "1080".into(),
             audio: audio.into(),
             audio_quality: audio_quality.into(),
+            premium: false,
+            premium_name: false,
             playlist: false,
             browser: None,
             auto_sign_in: false,
@@ -1418,6 +1738,43 @@ mod tests {
         assert_eq!(quality_suffix(&request("mp3", "128K")), " 128k");
         assert_eq!(quality_suffix(&request("m4a", "")), "");
         assert_eq!(quality_suffix(&request("best", "")), "");
+        // Premium and regular 1080p of the same video must not share a file name.
+        let mut premium = request("", "");
+        premium.premium = true;
+        premium.premium_name = true;
+        assert_ne!(quality_suffix(&premium), quality_suffix(&request("", "")));
+    }
+
+    #[test]
+    fn saved_positions_keep_their_meaning() {
+        assert_eq!(QUALITIES[3].1, "1080");
+        assert!(!QUALITIES[3].4);
+        assert_eq!(QUALITIES[11].3, "128K");
+        assert!(QUALITIES[12].4);
+    }
+
+    #[test]
+    fn lists_point_at_the_right_qualities() {
+        use super::{is_audio, AUDIO, DEFAULT_AUDIO, DEFAULT_QUALITY, VIDEO_FULL, VIDEO_SHORT};
+        let find = |list: &[(usize, &str)], name: &str| QUALITIES[list.iter().find(|q| q.1.starts_with(name)).unwrap().0];
+        assert!(find(VIDEO_SHORT, "Premium").4);
+        assert_eq!(find(VIDEO_SHORT, "Premium").1, ""); // best resolution, not capped at 1080p
+        assert_eq!(find(VIDEO_SHORT, "Best").1, "");
+        assert!(!find(VIDEO_SHORT, "Best").4);
+        assert_eq!(find(VIDEO_SHORT, "Medium").1, "1080");
+        assert_eq!(find(VIDEO_SHORT, "Low").1, "480");
+        assert_eq!(find(AUDIO, "MP3 320").3, "320K");
+        assert_eq!(find(AUDIO, "M4A").2, "m4a");
+        // Video lists hold only video, the audio list only audio, and between
+        // them the full video list and the audio list cover everything.
+        assert!(VIDEO_SHORT.iter().chain(VIDEO_FULL).all(|q| !is_audio(q.0)));
+        assert!(AUDIO.iter().all(|q| is_audio(q.0)));
+        let mut all: Vec<usize> = VIDEO_FULL.iter().chain(AUDIO).map(|q| q.0).collect();
+        all.sort();
+        assert_eq!(all, (0..QUALITIES.len()).collect::<Vec<_>>());
+        // Defaults are selectable.
+        assert!(VIDEO_SHORT.iter().any(|q| q.0 == DEFAULT_QUALITY));
+        assert!(AUDIO.iter().any(|q| q.0 == DEFAULT_AUDIO));
     }
 
     #[test]
