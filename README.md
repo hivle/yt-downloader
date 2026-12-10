@@ -60,23 +60,32 @@ follows.
 ## Using it
 
 1. **Give it a link.** Any of these works:
-   - Copy a video link and press **Download**. With the link bar empty, the app
-     takes the link from your clipboard. It looks at the clipboard only at the
-     moment you press the button.
+   - Copy a video link. The **Download** button lights up and reads
+     **Download from clipboard**; press it.
    - Paste or type a link into the link bar and press **Download** or Enter.
    - On Windows and macOS, open the video in your browser and press
      **Grab from browser**.
-2. **Find the file.** Open settings (the sliders icon) and press the arrow icon
-   next to the save folder.
+2. **Find the file.** Each finished download has a play icon and a folder icon.
 
-Each download gets its own progress bar. Two to four run at once and the rest
-wait their turn.
+The Download button is grey when there is nothing to download, and its words
+say what it is about to do: *Download*, *Download playlist*, *Download
+channel*, *Download 3 links*. To know whether a link has been copied, the app
+looks at the clipboard about once a second while the link bar is empty. It
+only checks for a link; nothing from the clipboard is saved or sent anywhere.
 
-**Several links at once:** open settings, paste the links into the **Links**
-box, one per line, and press **Download these links**. Repeated links are
-downloaded once, and anything that isn't a link is ignored. In a bulk download
-a playlist link downloads just its one video, and channel links are left out;
-download those on their own so the app can ask what you want.
+Each download gets its own row with the video's picture and a progress bar. Two
+to four run at once and the rest wait their turn. The list is still there the
+next time you open the app, until you clear it.
+
+**Several links at once:** paste them all into the link bar (or copy them all
+and press the button). Repeated links are downloaded once, and anything that
+isn't a link is ignored. Channel links are left out of a bulk download;
+download a channel on its own so the app can ask first.
+
+**Playlists:** a playlist link asks "Download this whole playlist?" first. A
+link to one video inside a playlist asks whether you want the whole playlist
+or just that video. A playlist is saved into its own folder, named after the
+playlist, inside your save folder.
 
 ### What the icons do
 
@@ -86,9 +95,13 @@ Hover over any icon and the bar at the bottom of the window explains it.
 |---|---|---|
 | Top right | Pin | Keeps the window above other windows |
 | Top right | Arrows pointing inward | Mini mode: a small strip that stays on top |
+| Beside the link bar | The current quality, e.g. `1080p` | Opens the quality list |
 | Beside the link bar | Music note | Audio only, on or off |
 | Beside the link bar | Sliders | Opens settings |
 | In settings, by the quality list | Three dots | Short quality list or every resolution |
+| On a finished download | Triangle | Plays the file |
+| On a finished download | Folder | Shows the file in its folder |
+| Top of the list | Lines with a cross | Clears the list (keeps the files) |
 | On a finished download | Cross | Removes it from the list. It asks first, with a tick box to also delete the file. That delete is permanent: the file does not go to the recycle bin |
 | On a running download | Square | Cancels it |
 
@@ -115,12 +128,12 @@ Hover over any icon and the bar at the bottom of the window explains it.
 
 ### Good to know
 
-- **Playlists and channels.** The app asks before downloading more than one video.
+- **Channels.** A channel link asks before downloading every video on it.
 - **The quality is part of the file name**, for example `Title [id] 1080p.mp4`
   or `Title [id] 320k.mp3`. Downloading the same video again at a different
   quality makes a second file. Downloading it again at the same quality is
   skipped, because that file already exists.
-- **Grab from browser lights up** on Windows when the browser behind the app is
+- **Grab from browser glows** on Windows when the browser behind the app is
   on a page it can grab. To do that, the app looks at your browser's address bar
   every couple of seconds while its window is open. The address is not saved or
   sent anywhere.
@@ -146,7 +159,7 @@ Hover over any icon and the bar at the bottom of the window explains it.
 | | Windows | macOS | Linux |
 |---|---|---|---|
 | Downloads (default) | `Videos\YouTube` | `~/Movies/YouTube` | `~/Videos/YouTube` |
-| yt-dlp, ffmpeg, settings, log | `%LOCALAPPDATA%\YtDownloader` | `~/Library/Application Support/YtDownloader` | `~/.local/share/YtDownloader` |
+| yt-dlp, ffmpeg, settings, downloads list and its pictures, log | `%LOCALAPPDATA%\YtDownloader` | `~/Library/Application Support/YtDownloader` | `~/.local/share/YtDownloader` |
 
 To remove the app completely, delete the app file and that second folder. On
 Linux, also delete `~/.local/share/applications/yt-downloader.desktop` and

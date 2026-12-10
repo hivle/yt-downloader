@@ -27,6 +27,7 @@ slint::include_modules!();
 
 const INFO_PREFIX: &str = "YTDL_INFO::";
 const FILE_PREFIX: &str = "YTDL_FILE::";
+const THUMB_PREFIX: &str = "YTDL_THUMB::";
 
 /// (label, video height or "" for best, audio format or "", MP3 bitrate or "",
 /// whether this is the higher-bitrate 1080p that YouTube gives Premium members).
@@ -72,6 +73,11 @@ const AUDIO: &[(usize, &str)] = &[
     (9, "MP3 320 kbps"),
     (10, "MP3 192 kbps"),
     (11, "MP3 128 kbps"),
+];
+/// Each quality in a word or two, for the label beside the link box.
+const SHORT_NAMES: [&str; 13] = [
+    "Best", "4K", "1440p", "1080p", "720p", "480p", "360p", "Original", "M4A", "MP3 320", "MP3 192", "MP3 128",
+    "Premium",
 ];
 const DEFAULT_AUDIO: usize = 8;
 const PREMIUM_NOTE: &str = "Requires sign-in and YouTube Premium";
@@ -120,6 +126,7 @@ fn remember_selection(ui: &AppWindow) {
     } else {
         ui.set_video_quality(quality as i32);
     }
+    ui.set_quality_short(SHORT_NAMES[quality].into());
     ui.set_quality_note(if QUALITIES[quality].4 { PREMIUM_NOTE } else { "" }.into());
 }
 
@@ -231,6 +238,10 @@ struct Shared {
     /// Downloads that failed because the site wanted a login, kept so they can be retried.
     /// Value: the request, and the browsers whose logins were already tried.
     needs_sign_in: Mutex<HashMap<i32, (Request, Vec<String>)>>,
+    /// Where each job's picture is kept on disk.
+    thumbs: Mutex<HashMap<i32, PathBuf>>,
+    /// Jobs whose picture is already being fetched.
+    thumb_started: Mutex<HashSet<i32>>,
     /// Whether to keep checking the browser so the Grab button can light up.
     watch_browser: AtomicBool,
     /// Set while the window is hidden in the tray: no point checking then.
@@ -264,6 +275,202 @@ fn kill_tree(pid: u32) {
 fn url_has_playlist(url: &str) -> bool {
     let l = url.to_lowercase();
     l.contains("list=") || l.contains("/playlist")
+}
+
+/// A link to a playlist itself, as opposed to one video that sits in a playlist.
+fn url_is_playlist_only(url: &str) -> bool {
+    let l = url.to_lowercase();
+    l.contains("/playlist") || (l.contains("list=") && !l.contains("v=") && !l.contains("youtu.be/"))
+}
+
+/// The Download button's words for a piece of text; empty when it holds no link.
+fn download_label(text: &str, audio: bool) -> String {
+    let urls = extract_urls(text);
+    match urls.as_slice() {
+        [] => String::new(),
+        [url] if url_is_youtube_channel(url) => "Download channel".into(),
+        [url] if url_is_playlist_only(url) => "Download playlist".into(),
+        [_] if audio => "Download audio".into(),
+        [_] => "Download".into(),
+        many => format!("Download {} links", many.len()),
+    }
+}
+
+/// The same for what is on the clipboard.
+fn clipboard_label(text: &str) -> String {
+    let urls = extract_urls(text);
+    match urls.as_slice() {
+        [] => String::new(),
+        [url] if url_is_youtube_channel(url) => "Channel from clipboard".into(),
+        [url] if url_is_playlist_only(url) => "Playlist from clipboard".into(),
+        [_] => "Download from clipboard".into(),
+        many => format!("{} links from clipboard", many.len()),
+    }
+}
+
+/// YouTube offers every picture in several sizes; a small JPEG is plenty for a row.
+fn small_thumbnail(url: &str) -> String {
+    let re = Regex::new(r"^https://i\d*\.ytimg\.com/vi(?:_webp)?/([\w-]{6,20})/").unwrap();
+    match re.captures(url) {
+        Some(c) => format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", &c[1]),
+        None => url.to_string(),
+    }
+}
+
+/// Fetches the picture for a row, once per download, and shows it.
+fn fetch_thumbnail(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, url: &str) {
+    if !url.starts_with("http") || !shared.thumb_started.lock().unwrap().insert(id) {
+        return;
+    }
+    let url = small_thumbnail(url);
+    let weak = weak.clone();
+    let shared = shared.clone();
+    std::thread::spawn(move || {
+        let dir = tools::app_dir().join("thumbs");
+        let _ = std::fs::create_dir_all(&dir);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let path = dir.join(format!("{stamp}-{id}.img"));
+        let fetched = (|| -> Result<(), Box<dyn std::error::Error>> {
+            use std::io::Read;
+            let resp = tools::agent(true).get(&url).call()?;
+            let mut bytes = Vec::new();
+            resp.into_reader().take(4_000_000).read_to_end(&mut bytes)?;
+            std::fs::write(&path, bytes)?;
+            Ok(())
+        })();
+        if let Err(e) = fetched {
+            log_line(&format!("Couldn't fetch the picture for a download: {e}"));
+            return;
+        }
+        let _ = weak.upgrade_in_event_loop(move |ui| match slint::Image::load_from_path(&path) {
+            Ok(image) => {
+                shared.thumbs.lock().unwrap().insert(id, path);
+                with_jobs(&ui, |jobs| {
+                    if let Some(row) = (0..jobs.row_count()).find(|&i| jobs.row_data(i).map(|j| j.id) == Some(id)) {
+                        let mut job = jobs.row_data(row).unwrap();
+                        job.thumb = image;
+                        job.has_thumb = true;
+                        jobs.set_row_data(row, job);
+                    }
+                });
+                save_history(&ui, &shared);
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&path);
+            }
+        });
+    });
+}
+
+/// One finished download, as remembered between sessions.
+#[derive(Serialize, Deserialize)]
+struct HistoryEntry {
+    title: String,
+    status: String,
+    failed: bool,
+    files: Vec<PathBuf>,
+    thumb: Option<PathBuf>,
+}
+
+const HISTORY_LIMIT: usize = 200;
+
+fn history_path() -> PathBuf {
+    tools::app_dir().join("history.json")
+}
+
+/// Writes the finished rows of the list to disk, so they are there next time.
+fn save_history(ui: &AppWindow, shared: &Shared) {
+    let files = shared.files.lock().unwrap();
+    let thumbs = shared.thumbs.lock().unwrap();
+    let mut entries: Vec<HistoryEntry> = Vec::new();
+    with_jobs(ui, |jobs| {
+        entries = jobs
+            .iter()
+            .filter(|j| !j.active)
+            .take(HISTORY_LIMIT)
+            .map(|j| HistoryEntry {
+                title: j.title.to_string(),
+                status: j.status.to_string(),
+                failed: j.failed,
+                files: files.get(&j.id).cloned().unwrap_or_default(),
+                thumb: thumbs.get(&j.id).cloned(),
+            })
+            .collect();
+    });
+    let _ = std::fs::create_dir_all(tools::app_dir());
+    if let Ok(json) = serde_json::to_string(&entries) {
+        let _ = std::fs::write(history_path(), json);
+    }
+}
+
+/// Puts the remembered downloads back in the list. Returns the highest id used.
+fn load_history(ui: &AppWindow, shared: &Shared) -> i32 {
+    let entries: Vec<HistoryEntry> = std::fs::read_to_string(history_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let mut id = 0;
+    let mut kept: HashSet<PathBuf> = HashSet::new();
+    with_jobs(ui, |jobs| {
+        for entry in entries {
+            id += 1;
+            let image = entry.thumb.as_ref().and_then(|p| slint::Image::load_from_path(p).ok());
+            if let (Some(path), Some(_)) = (&entry.thumb, &image) {
+                shared.thumbs.lock().unwrap().insert(id, path.clone());
+                kept.insert(path.clone());
+            }
+            jobs.push(Job {
+                id,
+                title: entry.title.into(),
+                status: entry.status.into(),
+                progress: 1.0,
+                active: false,
+                failed: entry.failed,
+                has_file: !entry.files.is_empty(),
+                has_thumb: image.is_some(),
+                thumb: image.unwrap_or_default(),
+            });
+            shared.files.lock().unwrap().insert(id, entry.files);
+        }
+    });
+    // Pictures that no remembered download uses any more.
+    if let Ok(dir) = std::fs::read_dir(tools::app_dir().join("thumbs")) {
+        for file in dir.flatten() {
+            if !kept.contains(&file.path()) {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
+    }
+    id
+}
+
+/// Forgets a row's picture, in memory and on disk.
+fn drop_thumbnail(shared: &Shared, id: i32) {
+    if let Some(path) = shared.thumbs.lock().unwrap().remove(&id) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Opens the folder holding `file` with the file selected where the system can do that.
+fn show_in_folder(file: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("explorer").raw_arg(format!("/select,\"{}\"", file.display())).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg("-R").arg(file).spawn();
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        if let Some(dir) = file.parent() {
+            let _ = open::that(dir);
+        }
+    }
 }
 
 fn url_is_youtube_channel(url: &str) -> bool {
@@ -443,6 +650,8 @@ fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
         // Final location of each saved file, so it can be deleted from the app later.
         "--print",
         "after_move:YTDL_FILE::%(filepath)s",
+        "--print",
+        "before_dl:YTDL_THUMB::%(thumbnail|)s",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -561,6 +770,10 @@ fn run_job(weak: Weak<AppWindow>, shared: Arc<Shared>, id: i32, req: Request) {
             }
         }
     });
+    {
+        let shared = shared.clone();
+        let _ = weak.upgrade_in_event_loop(move |ui| save_history(&ui, &shared));
+    }
     if ask_sign_in {
         let _ = weak.upgrade_in_event_loop(move |ui| ui.invoke_sign_in_needed(id));
     }
@@ -797,6 +1010,11 @@ fn download(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request
                 continue;
             }
 
+            if let Some(url) = line.strip_prefix(THUMB_PREFIX) {
+                fetch_thumbnail(weak, shared, id, url.trim());
+                continue;
+            }
+
             if let Some(path) = line.strip_prefix(FILE_PREFIX) {
                 let path = PathBuf::from(path.trim());
                 if !path.as_os_str().is_empty() {
@@ -973,6 +1191,8 @@ fn main() -> Result<(), slint::PlatformError> {
         premium_blocked: Mutex::new(HashMap::new()),
         notes: Mutex::new(HashMap::new()),
         needs_sign_in: Mutex::new(HashMap::new()),
+        thumbs: Mutex::new(HashMap::new()),
+        thumb_started: Mutex::new(HashSet::new()),
         // On macOS, asking a browser for its address shows a permission prompt,
         // so only start watching there after the user has pressed Grab once.
         watch_browser: AtomicBool::new(cfg!(windows)),
@@ -1003,6 +1223,8 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_save_dir(settings.save_dir.unwrap_or_else(default_save_dir).into());
     ui.set_on_top(settings.on_top.unwrap_or(false));
     ui.set_jobs(ModelRc::new(VecModel::<Job>::default()));
+    let last_id = load_history(&ui, &shared);
+    refresh_summary(&ui);
     ui.set_grab_supported(browser::supported());
 
     // Mini mode: a small always-on-top strip. Remembers the full window's size.
@@ -1093,7 +1315,7 @@ fn main() -> Result<(), slint::PlatformError> {
         move |done| *update_installed.borrow_mut() = done
     });
 
-    let next_id = Rc::new(RefCell::new(1i32));
+    let next_id = Rc::new(RefCell::new(last_id));
     // What the open question is about: a download waiting for the playlist /
     // channel answer, or a finished job whose files are about to be deleted.
     let pending: Rc<RefCell<Option<Pending>>> = Rc::new(RefCell::new(None));
@@ -1118,6 +1340,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     active: true,
                     failed: false,
                     has_file: false,
+                    has_thumb: false,
+                    thumb: Default::default(),
                 });
             });
             ui.set_url("".into());
@@ -1162,7 +1386,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 let (channels, videos): (Vec<&String>, Vec<&String>) =
                     urls.iter().partition(|u| url_is_youtube_channel(u));
                 for url in &videos {
-                    start_job(request(url));
+                    let mut req = request(url);
+                    // A playlist link among them is downloaded whole, into its own folder.
+                    req.playlist = url_is_playlist_only(url);
+                    start_job(req);
                 }
                 let mut status = format!("Started {} downloads.", videos.len());
                 if !channels.is_empty() {
@@ -1195,10 +1422,19 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_dialog_secondary("".into());
                 ui.set_dialog_check_label("".into());
                 ui.set_dialog_visible(true);
+            } else if url_is_playlist_only(&url) {
+                req.playlist = true;
+                *pending.borrow_mut() = Some(Pending::Download(req));
+                ui.set_dialog_title("Download this whole playlist?".into());
+                ui.set_dialog_text("Every video in the playlist is downloaded, into a folder named after the playlist inside your save folder.".into());
+                ui.set_dialog_primary("Download playlist".into());
+                ui.set_dialog_secondary("".into());
+                ui.set_dialog_check_label("".into());
+                ui.set_dialog_visible(true);
             } else if url_has_playlist(&url) {
                 *pending.borrow_mut() = Some(Pending::Download(req));
                 ui.set_dialog_title("This link contains a playlist".into());
-                ui.set_dialog_text("Download every video in the playlist (saved to its own folder), or only this one video?".into());
+                ui.set_dialog_text("Download every video in the playlist (into a folder named after the playlist), or only this one video?".into());
                 ui.set_dialog_primary("Whole playlist".into());
                 ui.set_dialog_secondary("Just this video".into());
                 ui.set_dialog_check_label("".into());
@@ -1210,6 +1446,22 @@ fn main() -> Result<(), slint::PlatformError> {
         })
     };
 
+    ui.on_download_label(|text, audio| download_label(&text, audio).into());
+
+    // The window passes along what is on the clipboard so the Download button
+    // can show whether there is a link to take. Only that yes/no is kept.
+    ui.on_clipboard_checked({
+        let weak = ui.as_weak();
+        move |text| {
+            if let Some(ui) = weak.upgrade() {
+                let label = clipboard_label(&text);
+                if ui.get_clipboard_label() != label.as_str() {
+                    ui.set_clipboard_label(label.into());
+                }
+            }
+        }
+    });
+
     // The Download button: the window has just copied the clipboard into `url`.
     ui.on_download({
         let weak = ui.as_weak();
@@ -1219,18 +1471,6 @@ fn main() -> Result<(), slint::PlatformError> {
             let text = ui.get_url().to_string();
             ui.set_url("".into());
             queue_links(text, "No link in the box or on the clipboard. Copy a video link, then press Download.");
-        }
-    });
-
-    // The links box in settings: one link or many.
-    ui.on_download_links({
-        let weak = ui.as_weak();
-        let queue_links = queue_links.clone();
-        move || {
-            let Some(ui) = weak.upgrade() else { return };
-            if queue_links(ui.get_links().to_string(), "No links in the box. Paste one or more video links first.") {
-                ui.set_links("".into());
-            }
         }
     });
 
@@ -1413,6 +1653,8 @@ fn main() -> Result<(), slint::PlatformError> {
                             jobs.remove(row);
                         }
                     });
+                    drop_thumbnail(&shared, id);
+                    save_history(&ui, &shared);
                     refresh_summary(&ui);
                 }
                 _ => {}
@@ -1429,6 +1671,7 @@ fn main() -> Result<(), slint::PlatformError> {
         move |id| {
             let Some(ui) = weak.upgrade() else { return };
             let mut ask_about: Option<String> = None;
+            let mut removed = false;
             with_jobs(&ui, |jobs| {
                 let Some(row) = (0..jobs.row_count()).find(|&i| jobs.row_data(i).map(|j| j.id) == Some(id)) else { return };
                 let mut job = jobs.row_data(row).unwrap();
@@ -1447,6 +1690,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     // Nothing on disk to decide about: just drop the entry.
                     shared.files.lock().unwrap().remove(&id);
                     jobs.remove(row);
+                    removed = true;
                 } else if existing == 1 {
                     ask_about = Some("Also delete the file permanently".to_string());
                 } else {
@@ -1466,21 +1710,68 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_dialog_secondary("".into());
                 ui.set_dialog_visible(true);
             }
+            if removed {
+                drop_thumbnail(&shared, id);
+                save_history(&ui, &shared);
+            }
             refresh_summary(&ui);
+        }
+    });
+
+    // Play a finished download, or show it in its folder.
+    let job_file = {
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        Rc::new(move |id: i32| -> Option<PathBuf> {
+            let files = shared.files.lock().unwrap().get(&id).cloned().unwrap_or_default();
+            let found = files.into_iter().find(|f| f.exists());
+            if found.is_none() {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_status("The file isn't there any more: it was moved or deleted.".into());
+                    ui.set_status_ok(false);
+                }
+            }
+            found
+        })
+    };
+    ui.on_job_play({
+        let job_file = job_file.clone();
+        move |id| {
+            if let Some(file) = job_file(id) {
+                if let Err(e) = open::that(&file) {
+                    log_line(&format!("Couldn't open {}: {e}", file.display()));
+                }
+            }
+        }
+    });
+    ui.on_job_show({
+        let job_file = job_file.clone();
+        move |id| {
+            if let Some(file) = job_file(id) {
+                show_in_folder(&file);
+            }
         }
     });
 
     ui.on_clear_finished({
         let weak = ui.as_weak();
+        let shared = shared.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return };
+            let mut gone: Vec<i32> = Vec::new();
             with_jobs(&ui, |jobs| {
                 for i in (0..jobs.row_count()).rev() {
-                    if jobs.row_data(i).map(|j| !j.active).unwrap_or(false) {
+                    if let Some(job) = jobs.row_data(i).filter(|j| !j.active) {
+                        gone.push(job.id);
                         jobs.remove(i);
                     }
                 }
             });
+            for id in gone {
+                shared.files.lock().unwrap().remove(&id);
+                drop_thumbnail(&shared, id);
+            }
+            save_history(&ui, &shared);
             refresh_summary(&ui);
         }
     });
@@ -1774,6 +2065,26 @@ mod tests {
         let text = "https://youtu.be/a\nsome words https://vimeo.com/1, and\nhttps://youtu.be/a again\n";
         assert_eq!(extract_urls(text), vec!["https://youtu.be/a", "https://vimeo.com/1"]);
         assert!(extract_urls("no links here").is_empty());
+    }
+
+    #[test]
+    fn button_words_follow_the_link() {
+        use super::{clipboard_label, download_label, small_thumbnail};
+        assert_eq!(download_label("hello", false), "");
+        assert_eq!(download_label("https://youtu.be/a", false), "Download");
+        assert_eq!(download_label("https://youtu.be/a", true), "Download audio");
+        assert_eq!(download_label("https://www.youtube.com/playlist?list=PL1", false), "Download playlist");
+        // One video that happens to sit in a playlist: the question comes after pressing.
+        assert_eq!(download_label("https://www.youtube.com/watch?v=a&list=PL1", false), "Download");
+        assert_eq!(download_label("https://www.youtube.com/@someone", false), "Download channel");
+        assert_eq!(download_label("https://youtu.be/a https://youtu.be/b", false), "Download 2 links");
+        assert_eq!(clipboard_label("nothing"), "");
+        assert_eq!(clipboard_label("https://www.youtube.com/playlist?list=PL1"), "Playlist from clipboard");
+        assert_eq!(
+            small_thumbnail("https://i.ytimg.com/vi_webp/abc-_123XYZ/maxresdefault.webp"),
+            "https://i.ytimg.com/vi/abc-_123XYZ/mqdefault.jpg"
+        );
+        assert_eq!(small_thumbnail("https://example.com/t.jpg"), "https://example.com/t.jpg");
     }
 
     #[test]
