@@ -21,6 +21,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 slint::include_modules!();
 
 const INFO_PREFIX: &str = "YTDL_INFO::";
+const FILE_PREFIX: &str = "YTDL_FILE::";
 const LOG_MAX_CHARS: usize = 20_000;
 
 /// (label, video height or "" for best, audio format or "", MP3 bitrate or "")
@@ -104,6 +105,7 @@ struct Shared {
     max_parallel: usize,
     cancelled: Mutex<HashSet<i32>>,
     running: Mutex<HashMap<i32, u32>>, // job id -> process id
+    files: Mutex<HashMap<i32, Vec<PathBuf>>>, // job id -> files it saved
 }
 
 impl Shared {
@@ -250,6 +252,9 @@ fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
         "--progress",
         "--progress-delta",
         "0.5",
+        // Final location of each saved file, so it can be deleted from the app later.
+        "--print",
+        "after_move:YTDL_FILE::%(filepath)s",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -287,6 +292,11 @@ fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
     args
 }
 
+enum Pending {
+    Download(Request),
+    Delete(i32),
+}
+
 enum Outcome {
     Done,
     Cancelled,
@@ -297,8 +307,10 @@ fn run_job(weak: Weak<AppWindow>, shared: Arc<Shared>, id: i32, req: Request) {
     let outcome = run_job_inner(&weak, &shared, id, &req);
     shared.running.lock().unwrap().remove(&id);
     shared.cancelled.lock().unwrap().remove(&id);
+    let has_file = shared.files.lock().unwrap().get(&id).map(|f| !f.is_empty()).unwrap_or(false);
     update_job(&weak, id, move |job| {
         job.active = false;
+        job.has_file = has_file;
         match outcome {
             Outcome::Done => {
                 job.progress = 1.0;
@@ -441,6 +453,14 @@ fn download(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request
                 continue;
             }
 
+            if let Some(path) = line.strip_prefix(FILE_PREFIX) {
+                let path = PathBuf::from(path.trim());
+                if !path.as_os_str().is_empty() {
+                    shared.files.lock().unwrap().entry(id).or_default().push(path);
+                }
+                continue;
+            }
+
             if let Some(c) = progress_re.captures(&line) {
                 let pct: f32 = c[1].parse().unwrap_or(0.0);
                 let eta = c.get(3).map(|m| format!(" · {} left", m.as_str())).unwrap_or_default();
@@ -554,6 +574,8 @@ fn round_window_corners(ui: &AppWindow) {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    updates::remember_exe();
+
     // Diagnostic: print the address "Grab from browser" would use, then exit.
     if std::env::args().nth(1).as_deref() == Some("--print-browser-url") {
         println!("{}", browser::grab_url().unwrap_or_else(|| "(none found)".into()));
@@ -589,6 +611,7 @@ fn main() -> Result<(), slint::PlatformError> {
         max_parallel,
         cancelled: Mutex::new(HashSet::new()),
         running: Mutex::new(HashMap::new()),
+        files: Mutex::new(HashMap::new()),
     });
 
     let labels: Vec<SharedString> = QUALITIES.iter().map(|q| q.0.into()).collect();
@@ -700,8 +723,9 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let next_id = Rc::new(RefCell::new(1i32));
-    // A download waiting for the playlist / channel question to be answered.
-    let pending: Rc<RefCell<Option<Request>>> = Rc::new(RefCell::new(None));
+    // What the open question is about: a download waiting for the playlist /
+    // channel answer, or a finished job whose files are about to be deleted.
+    let pending: Rc<RefCell<Option<Pending>>> = Rc::new(RefCell::new(None));
 
     let start_job = {
         let weak = ui.as_weak();
@@ -722,6 +746,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     progress: 0.0,
                     active: true,
                     failed: false,
+                    has_file: false,
                 });
             });
             ui.set_url("".into());
@@ -771,14 +796,14 @@ fn main() -> Result<(), slint::PlatformError> {
 
             if url_is_youtube_channel(&url) {
                 req.playlist = true;
-                *pending.borrow_mut() = Some(req);
+                *pending.borrow_mut() = Some(Pending::Download(req));
                 ui.set_dialog_title("This link is a whole channel".into());
                 ui.set_dialog_text("Downloading it gets every video on the channel. That can be hundreds of files and many gigabytes.".into());
                 ui.set_dialog_primary("Download the whole channel".into());
                 ui.set_dialog_secondary("".into());
                 ui.set_dialog_visible(true);
             } else if url_has_playlist(&url) {
-                *pending.borrow_mut() = Some(req);
+                *pending.borrow_mut() = Some(Pending::Download(req));
                 ui.set_dialog_title("This link contains a playlist".into());
                 ui.set_dialog_text("Download every video in the playlist (saved to its own folder), or only this one video?".into());
                 ui.set_dialog_primary("Whole playlist".into());
@@ -790,20 +815,73 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    ui.on_job_delete({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        let pending = pending.clone();
+        move |id| {
+            let Some(ui) = weak.upgrade() else { return };
+            let files = shared.files.lock().unwrap().get(&id).cloned().unwrap_or_default();
+            let existing: Vec<&PathBuf> = files.iter().filter(|f| f.exists()).collect();
+            let text = match existing.as_slice() {
+                [] => "The file is no longer in the save folder. This only removes the entry from the list.".to_string(),
+                [one] => format!(
+                    "\"{}\" will be moved to the recycle bin.",
+                    one.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                many => format!("{} files from this download will be moved to the recycle bin.", many.len()),
+            };
+            *pending.borrow_mut() = Some(Pending::Delete(id));
+            ui.set_dialog_title("Delete the downloaded file?".into());
+            ui.set_dialog_text(text.into());
+            ui.set_dialog_primary(if existing.is_empty() { "Remove from list" } else { "Delete file" }.into());
+            ui.set_dialog_secondary("".into());
+            ui.set_dialog_visible(true);
+        }
+    });
+
     ui.on_dialog_result({
         let weak = ui.as_weak();
+        let shared = shared.clone();
         let pending = pending.clone();
         let start_job = start_job.clone();
         move |choice| {
             let Some(ui) = weak.upgrade() else { return };
             ui.set_dialog_visible(false);
-            let Some(mut req) = pending.borrow_mut().take() else { return };
-            match choice {
-                1 => req.playlist = true,
-                2 => req.playlist = false,
-                _ => return,
+            match pending.borrow_mut().take() {
+                Some(Pending::Download(mut req)) => {
+                    match choice {
+                        1 => req.playlist = true,
+                        2 => req.playlist = false,
+                        _ => return,
+                    }
+                    start_job(req);
+                }
+                Some(Pending::Delete(id)) if choice == 1 => {
+                    let files = shared.files.lock().unwrap().remove(&id).unwrap_or_default();
+                    let mut failed = 0;
+                    for file in files.iter().filter(|f| f.exists()) {
+                        match trash::delete(file) {
+                            Ok(()) => append_log(&ui, &format!("Moved to the recycle bin: {}", file.display())),
+                            Err(e) => {
+                                failed += 1;
+                                append_log(&ui, &format!("Couldn't delete {}: {e}", file.display()));
+                            }
+                        }
+                    }
+                    if failed > 0 {
+                        ui.set_status(format!("{failed} file(s) couldn't be deleted — see the log.").into());
+                        ui.set_status_ok(false);
+                    }
+                    with_jobs(&ui, |jobs| {
+                        if let Some(row) = (0..jobs.row_count()).find(|&i| jobs.row_data(i).map(|j| j.id) == Some(id)) {
+                            jobs.remove(row);
+                        }
+                    });
+                    refresh_summary(&ui);
+                }
+                _ => {}
             }
-            start_job(req);
         }
     });
 
@@ -823,6 +901,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     job.status = "Cancelling…".into();
                     jobs.set_row_data(row, job);
                 } else {
+                    // Only the list entry goes; the file stays where it is.
+                    shared.files.lock().unwrap().remove(&id);
                     jobs.remove(row);
                 }
             });

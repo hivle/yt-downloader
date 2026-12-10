@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use crate::tools;
 
@@ -13,6 +14,20 @@ pub const RELEASES_PAGE: &str = "https://github.com/hivle/yt-downloader/releases
 /// A one-line text file in the repository holding the newest published build number.
 const LATEST_URL: &str =
     "https://raw.githubusercontent.com/hivle/yt-downloader/HEAD/docs/rust/latest.txt";
+
+/// Where the program file lives, captured at startup. After an update the running
+/// program has been renamed aside, and asking the system then gives the old name.
+static EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+pub fn remember_exe() {
+    EXE.get_or_init(|| std::env::current_exe().ok());
+}
+
+fn exe_path() -> Res<PathBuf> {
+    EXE.get_or_init(|| std::env::current_exe().ok())
+        .clone()
+        .ok_or_else(|| "couldn't find the program's own file".into())
+}
 
 /// Build number baked in by the release build. Local builds have none and never
 /// report updates.
@@ -52,7 +67,7 @@ fn sibling(exe: &PathBuf, suffix: &str) -> PathBuf {
 /// The new version starts being used the next time the app is launched.
 pub fn install(build: u64) -> Res<()> {
     let asset = asset_name().ok_or("this system can't update itself")?;
-    let exe = std::env::current_exe()?;
+    let exe = exe_path()?;
     let url = format!("{RELEASES_PAGE}/download/rust-preview-{build}/{asset}");
     let download = sibling(&exe, ".download");
     let new = sibling(&exe, ".new");
@@ -100,12 +115,13 @@ pub fn install(build: u64) -> Res<()> {
 
 /// Removes the previous version left behind by an update.
 pub fn cleanup_after_update() {
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = exe_path() {
         let _ = fs::remove_file(sibling(&exe, ".old"));
     }
 }
 
 /// Starts the (possibly just updated) program again.
-pub fn relaunch() -> std::io::Result<()> {
-    std::process::Command::new(std::env::current_exe()?).spawn().map(|_| ())
+pub fn relaunch() -> Res<()> {
+    std::process::Command::new(exe_path()?).spawn()?;
+    Ok(())
 }

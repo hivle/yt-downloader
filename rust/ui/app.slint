@@ -7,6 +7,7 @@ export struct Job {
     progress: float,   // 0..1
     active: bool,
     failed: bool,
+    has-file: bool,   // a finished download whose file(s) can be deleted
 }
 
 global Theme {
@@ -100,6 +101,45 @@ component ResizeGrip inherits TouchArea {
     }
 }
 
+// Small square button showing a drawn icon (24x24 path) instead of words.
+component IconBtn inherits Rectangle {
+    in property <string> icon;
+    in property <bool> danger;
+    in property <bool> shown: true;
+    out property <bool> hovered: ta.has-hover;
+    callback clicked;
+
+    width: root.shown ? 32px : 0px;
+    height: 32px;
+    visible: root.shown;
+    border-radius: 9px;
+    background: ta.has-hover
+        ? (root.danger ? (Theme.dark ? #4a2226 : #fde8e8) : Theme.soft-hover)
+        : Theme.soft;
+    animate background { duration: 120ms; }
+
+    Path {
+        width: 18px;
+        height: 18px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: root.icon;
+        stroke: (root.danger && ta.has-hover) ? Theme.err : Theme.text;
+        stroke-width: 1.5px;
+        fill: transparent;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+global Icons {
+    out property <string> bin: "M 4 7 L 20 7 M 9 7 L 9 4.5 L 15 4.5 L 15 7 M 6.5 7 L 7.5 20 L 16.5 20 L 17.5 7 M 10 10.5 L 10 16.5 M 14 10.5 L 14 16.5";
+    out property <string> cross: "M 6.5 6.5 L 17.5 17.5 M 17.5 6.5 L 6.5 17.5";
+    out property <string> stop: "M 7.5 7.5 L 16.5 7.5 L 16.5 16.5 L 7.5 16.5 Z";
+}
+
 component Label inherits Text {
     color: Theme.muted;
     font-size: 12px;
@@ -107,7 +147,8 @@ component Label inherits Text {
 
 component JobCard inherits Rectangle {
     in property <Job> job;
-    callback action;
+    callback action;        // cancel while running, otherwise remove from the list
+    callback delete-file;   // move the downloaded file(s) to the recycle bin
 
     height: 68px;
     border-radius: 12px;
@@ -145,19 +186,34 @@ component JobCard inherits Rectangle {
                 }
             }
             Text {
-                text: root.job.status;
-                color: root.job.failed ? Theme.err : Theme.muted;
+                // While the pointer is over an icon, say what that icon does.
+                text: del.hovered ? "Delete the file (moves it to the recycle bin)"
+                    : act.hovered ? (root.job.active ? "Cancel this download" : "Remove from this list (keeps the file)")
+                    : root.job.status;
+                color: (root.job.failed && !del.hovered && !act.hovered) ? Theme.err : Theme.muted;
                 font-size: 11px;
                 overflow: elide;
             }
         }
-        VerticalLayout {
-            alignment: center;
-            Btn {
-                text: root.job.active ? "Cancel" : "Remove";
-                font-size: 12px;
-                height: 28px;
-                clicked => { root.action(); }
+        HorizontalLayout {
+            horizontal-stretch: 0;
+            spacing: 6px;
+            padding-right: 6px;
+            VerticalLayout {
+                alignment: center;
+                del := IconBtn {
+                    icon: Icons.bin;
+                    danger: true;
+                    shown: !root.job.active && root.job.has-file;
+                    clicked => { root.delete-file(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                act := IconBtn {
+                    icon: root.job.active ? Icons.stop : Icons.cross;
+                    clicked => { root.action(); }
+                }
             }
         }
     }
@@ -228,6 +284,7 @@ export component AppWindow inherits Window {
     callback browse();
     callback open-folder();
     callback job-action(int);
+    callback job-delete(int);
     callback clear-finished();
     callback settings-changed();
     callback dialog-result(int);   // 0 = cancel, 1 = primary, 2 = secondary
@@ -565,6 +622,7 @@ export component AppWindow inherits Window {
                     for job in root.jobs: JobCard {
                         job: job;
                         action => { root.job-action(job.id); }
+                        delete-file => { root.job-delete(job.id); }
                     }
                 }
             }
