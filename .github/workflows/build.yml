@@ -10,6 +10,8 @@ on:
       - '**.md'
       - 'docs/**'
       - '.github/workflows/screenshot.yml'
+      - 'rust/**'
+      - '.github/workflows/rust.yml'
   workflow_dispatch:
 
 permissions:

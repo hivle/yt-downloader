@@ -1,0 +1,686 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod tools;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
+
+slint::include_modules!();
+
+const INFO_PREFIX: &str = "YTDL_INFO::";
+const LOG_MAX_CHARS: usize = 20_000;
+
+/// (label, video height or "" for best, audio format or "")
+const QUALITIES: &[(&str, &str, &str)] = &[
+    ("Best available", "", ""),
+    ("2160p (4K)", "2160", ""),
+    ("1440p", "1440", ""),
+    ("1080p", "1080", ""),
+    ("720p", "720", ""),
+    ("480p", "480", ""),
+    ("360p", "360", ""),
+    ("Audio only – M4A (fast)", "", "m4a"),
+    ("Audio only – MP3", "", "mp3"),
+];
+const DEFAULT_QUALITY: usize = 5;
+
+const BROWSERS: &[&str] = &[
+    "None", "chrome", "edge", "firefox", "brave", "opera", "vivaldi", "chromium", "safari",
+];
+
+#[derive(Serialize, Deserialize, Default)]
+struct Settings {
+    save_dir: Option<String>,
+    quality: Option<usize>,
+    browser: Option<usize>,
+    on_top: Option<bool>,
+}
+
+fn settings_path() -> PathBuf {
+    tools::app_dir().join("settings.json")
+}
+
+fn load_settings() -> Settings {
+    std::fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_settings(ui: &AppWindow) {
+    let s = Settings {
+        save_dir: Some(ui.get_save_dir().to_string()),
+        quality: Some(ui.get_quality_index().max(0) as usize),
+        browser: Some(ui.get_browser_index().max(0) as usize),
+        on_top: Some(ui.get_on_top()),
+    };
+    let _ = std::fs::create_dir_all(tools::app_dir());
+    if let Ok(json) = serde_json::to_string_pretty(&s) {
+        let _ = std::fs::write(settings_path(), json);
+    }
+}
+
+fn default_save_dir() -> String {
+    dirs::video_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Videos")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("YouTube")
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[derive(Clone)]
+struct Request {
+    url: String,
+    out_dir: String,
+    height: String,
+    audio: String,
+    playlist: bool,
+    browser: Option<String>,
+}
+
+/// State shared between the window and the download threads.
+struct Shared {
+    setup_done: (Mutex<bool>, Condvar),
+    free_slots: (Mutex<usize>, Condvar),
+    max_parallel: usize,
+    cancelled: Mutex<HashSet<i32>>,
+    running: Mutex<HashMap<i32, u32>>, // job id -> process id
+}
+
+impl Shared {
+    fn is_cancelled(&self, id: i32) -> bool {
+        self.cancelled.lock().unwrap().contains(&id)
+    }
+}
+
+fn kill_tree(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        // The child leads its own process group, so this also stops ffmpeg.
+        libc::kill(-(pid as i32), libc::SIGTERM);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(0x0800_0000)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn url_has_playlist(url: &str) -> bool {
+    let l = url.to_lowercase();
+    l.contains("list=") || l.contains("/playlist")
+}
+
+fn url_is_youtube_channel(url: &str) -> bool {
+    let l = url.to_lowercase();
+    let rest = l.split("://").nth(1).unwrap_or(&l);
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if !(host == "youtube.com" || host.ends_with(".youtube.com")) {
+        return false;
+    }
+    ["@", "channel/", "c/", "user/"].iter().any(|p| path.starts_with(p))
+}
+
+fn extract_url(text: &str) -> Option<String> {
+    let re = Regex::new(r#"https?://[^\s<>"']+"#).unwrap();
+    re.find(text.trim()).map(|m| m.as_str().to_string())
+}
+
+fn append_log(ui: &AppWindow, line: &str) {
+    let mut log = ui.get_log().to_string();
+    if log.len() > LOG_MAX_CHARS {
+        let mut cut = log.len() - LOG_MAX_CHARS / 2;
+        while !log.is_char_boundary(cut) {
+            cut += 1;
+        }
+        log = match log[cut..].find('\n') {
+            Some(nl) => log[cut + nl + 1..].to_string(),
+            None => log[cut..].to_string(),
+        };
+    }
+    log.push_str(line);
+    log.push('\n');
+    ui.set_log(log.into());
+}
+
+fn log_from_thread(weak: &Weak<AppWindow>, line: String) {
+    let _ = weak.upgrade_in_event_loop(move |ui| append_log(&ui, &line));
+}
+
+fn with_jobs(ui: &AppWindow, f: impl FnOnce(&VecModel<Job>)) {
+    let model = ui.get_jobs();
+    if let Some(vec) = model.as_any().downcast_ref::<VecModel<Job>>() {
+        f(vec);
+    }
+}
+
+fn update_job(weak: &Weak<AppWindow>, id: i32, f: impl FnOnce(&mut Job) + Send + 'static) {
+    let _ = weak.upgrade_in_event_loop(move |ui| {
+        with_jobs(&ui, |jobs| {
+            if let Some(row) = (0..jobs.row_count()).find(|&i| jobs.row_data(i).map(|j| j.id) == Some(id)) {
+                let mut job = jobs.row_data(row).unwrap();
+                f(&mut job);
+                jobs.set_row_data(row, job);
+            }
+        });
+    });
+}
+
+fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
+    let out = PathBuf::from(&req.out_dir);
+    let template = if req.playlist {
+        out.join("%(playlist_title|)s")
+            .join("%(playlist_index)03d - %(title)s [%(id)s].%(ext)s")
+    } else {
+        out.join("%(title)s [%(id)s].%(ext)s")
+    };
+
+    let format = if req.audio == "m4a" {
+        "bestaudio[ext=m4a]/bestaudio/best".to_string()
+    } else if !req.audio.is_empty() {
+        "bestaudio/best".to_string()
+    } else if ffmpeg.is_none() {
+        // Without ffmpeg nothing can be merged, so take a ready-made single file.
+        if req.height.is_empty() { "best".to_string() } else { format!("best[height<={0}]/best", req.height) }
+    } else if req.height.is_empty() {
+        "bestvideo*+bestaudio/best".to_string()
+    } else {
+        format!("bestvideo[height<={0}]+bestaudio/best[height<={0}]/best", req.height)
+    };
+
+    let mut args: Vec<String> = [
+        "--newline",
+        "--no-warnings",
+        "--no-restrict-filenames",
+        "--windows-filenames",
+        // Real title and playlist position before each file. --print implies
+        // --quiet, so --progress keeps the progress lines coming.
+        "--print",
+        "before_dl:YTDL_INFO::%(playlist_index|)s::%(n_entries|)s::%(playlist_title|)s::%(title)s",
+        "--progress",
+        "--progress-delta",
+        "0.5",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+
+    args.push("-f".into());
+    args.push(format);
+    args.push("-o".into());
+    args.push(template.to_string_lossy().into_owned());
+    args.push(if req.playlist { "--yes-playlist" } else { "--no-playlist" }.into());
+
+    match req.audio.as_str() {
+        "m4a" => args.extend(["-x", "--audio-format", "m4a"].map(String::from)),
+        "mp3" => args.extend(["-x", "--audio-format", "mp3", "--audio-quality", "192K"].map(String::from)),
+        _ if ffmpeg.is_some() => {
+            // Prefer H.264/AAC at the chosen resolution: plays smoothly on weak hardware.
+            args.extend(["-S", "res,vcodec:h264,acodec:aac", "--merge-output-format", "mp4"].map(String::from))
+        }
+        _ => {}
+    }
+    if let Some(b) = &req.browser {
+        args.push("--cookies-from-browser".into());
+        args.push(b.clone());
+    }
+    if let Some(f) = ffmpeg {
+        args.push("--ffmpeg-location".into());
+        args.push(f.to_string_lossy().into_owned());
+    }
+    args.push(req.url.clone());
+    args
+}
+
+enum Outcome {
+    Done,
+    Cancelled,
+    Failed(String),
+}
+
+fn run_job(weak: Weak<AppWindow>, shared: Arc<Shared>, id: i32, req: Request) {
+    let outcome = run_job_inner(&weak, &shared, id, &req);
+    shared.running.lock().unwrap().remove(&id);
+    shared.cancelled.lock().unwrap().remove(&id);
+    update_job(&weak, id, move |job| {
+        job.active = false;
+        match outcome {
+            Outcome::Done => {
+                job.progress = 1.0;
+                job.status = "Done".into();
+            }
+            Outcome::Cancelled => job.status = "Cancelled".into(),
+            Outcome::Failed(msg) => {
+                job.failed = true;
+                job.status = msg.into();
+            }
+        }
+    });
+}
+
+fn run_job_inner(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request) -> Outcome {
+    // 1. Wait until yt-dlp / ffmpeg are in place.
+    {
+        let (lock, cv) = &shared.setup_done;
+        let mut done = lock.lock().unwrap();
+        if !*done {
+            update_job(weak, id, |j| j.status = "Waiting for first-time setup…".into());
+        }
+        while !*done {
+            if shared.is_cancelled(id) {
+                return Outcome::Cancelled;
+            }
+            done = cv.wait_timeout(done, Duration::from_millis(300)).unwrap().0;
+        }
+    }
+
+    // 2. Wait for a free download slot.
+    {
+        let (lock, cv) = &shared.free_slots;
+        let mut free = lock.lock().unwrap();
+        if *free == 0 {
+            let n = shared.max_parallel;
+            update_job(weak, id, move |j| j.status = format!("Queued — {n} downloads already running").into());
+        }
+        while *free == 0 {
+            if shared.is_cancelled(id) {
+                return Outcome::Cancelled;
+            }
+            free = cv.wait_timeout(free, Duration::from_millis(300)).unwrap().0;
+        }
+        *free -= 1;
+    }
+    let outcome = download(weak, shared, id, req);
+    {
+        let (lock, cv) = &shared.free_slots;
+        *lock.lock().unwrap() += 1;
+        cv.notify_all();
+    }
+    outcome
+}
+
+fn download(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request) -> Outcome {
+    if shared.is_cancelled(id) {
+        return Outcome::Cancelled;
+    }
+    let Some(ytdlp) = tools::ytdlp_path() else {
+        return Outcome::Failed("yt-dlp is missing — check your internet connection and restart".into());
+    };
+    if let Err(e) = std::fs::create_dir_all(&req.out_dir) {
+        return Outcome::Failed(format!("Can't create the save folder: {e}"));
+    }
+    let ffmpeg = tools::find_ffmpeg();
+    update_job(weak, id, |j| j.status = "Starting…".into());
+
+    let mut cmd = Command::new(&ytdlp);
+    cmd.args(build_args(req, ffmpeg.as_ref()))
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // no console window
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Outcome::Failed(format!("Couldn't start yt-dlp: {e}")),
+    };
+    shared.running.lock().unwrap().insert(id, child.id());
+    if shared.is_cancelled(id) {
+        kill_tree(child.id());
+    }
+
+    // Errors arrive on stderr; keep the last one to show on the row.
+    let last_error = Arc::new(Mutex::new(String::new()));
+    let stderr_thread = child.stderr.take().map(|stderr| {
+        let weak = weak.clone();
+        let last_error = last_error.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&line).trim_end().to_string();
+                if line.is_empty() {
+                    continue;
+                }
+                if line.starts_with("ERROR") {
+                    *last_error.lock().unwrap() = line.clone();
+                }
+                log_from_thread(&weak, line);
+            }
+        })
+    });
+
+    let progress_re =
+        Regex::new(r"^\[download\]\s+([\d.]+)%\s+of\s+~?\s*\S+\s+at\s+(\S+)(?:\s+ETA\s+(\S+))?").unwrap();
+    let finished_re = Regex::new(r"^\[download\]\s+100(?:\.0)?%\s+of\b").unwrap();
+    let mut position = String::new(); // "[2/10] " inside a playlist
+
+    if let Some(stdout) = child.stdout.take() {
+        for raw in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+            let line = String::from_utf8_lossy(&raw).trim_end().to_string();
+
+            if let Some(info) = line.strip_prefix(INFO_PREFIX) {
+                let parts: Vec<&str> = info.splitn(4, "::").collect();
+                if parts.len() == 4 {
+                    position = match (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
+                        (Ok(i), Ok(n)) => format!("[{i}/{n}] "),
+                        _ => String::new(),
+                    };
+                    let title = if req.playlist && !parts[2].trim().is_empty() {
+                        parts[2].trim().to_string()
+                    } else {
+                        parts[3].trim().to_string()
+                    };
+                    if !title.is_empty() {
+                        update_job(weak, id, move |j| j.title = title.into());
+                    }
+                }
+                continue;
+            }
+
+            if let Some(c) = progress_re.captures(&line) {
+                let pct: f32 = c[1].parse().unwrap_or(0.0);
+                let eta = c.get(3).map(|m| format!(" · {} left", m.as_str())).unwrap_or_default();
+                let status = format!("{position}{pct:.1}% · {}{eta}", &c[2]);
+                update_job(weak, id, move |j| {
+                    j.progress = pct / 100.0;
+                    j.status = status.into();
+                });
+                continue;
+            }
+
+            if finished_re.is_match(&line) {
+                let status = format!("{position}Processing…");
+                update_job(weak, id, move |j| {
+                    j.progress = 1.0;
+                    j.status = status.into();
+                });
+            }
+            if !line.is_empty() {
+                log_from_thread(weak, line);
+            }
+        }
+    }
+
+    let status = child.wait();
+    if let Some(t) = stderr_thread {
+        let _ = t.join();
+    }
+
+    if shared.is_cancelled(id) {
+        return Outcome::Cancelled;
+    }
+    match status {
+        Ok(s) if s.success() => Outcome::Done,
+        Ok(_) => {
+            let err = last_error.lock().unwrap().clone();
+            Outcome::Failed(if err.is_empty() { "Download failed — see the log".into() } else { err })
+        }
+        Err(e) => Outcome::Failed(format!("yt-dlp stopped unexpectedly: {e}")),
+    }
+}
+
+fn start_setup(weak: Weak<AppWindow>, shared: Arc<Shared>) {
+    std::thread::spawn(move || {
+        let log = |line: String| log_from_thread(&weak, line);
+        let set_status = |text: String, ok: bool| {
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_status(text.into());
+                ui.set_status_ok(ok);
+            });
+        };
+
+        set_status("Setting up yt-dlp and ffmpeg…".into(), true);
+        if let Err(e) = tools::ensure_ytdlp(&log) {
+            log(format!("yt-dlp setup error: {e}"));
+        }
+        if let Err(e) = tools::ensure_ffmpeg(&log) {
+            log(format!("ffmpeg setup error: {e}"));
+        }
+
+        if tools::ytdlp_path().is_none() {
+            set_status("yt-dlp is missing — check your internet connection, then restart.".into(), false);
+        } else if tools::find_ffmpeg().is_none() {
+            set_status("Ready, but ffmpeg is missing: quality is limited and audio conversion won't work.".into(), false);
+        } else {
+            let v = tools::ytdlp_version().unwrap_or_else(|| "unknown".into());
+            set_status(format!("Ready · yt-dlp {v}"), true);
+        }
+
+        let (lock, cv) = &shared.setup_done;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    });
+}
+
+fn main() -> Result<(), slint::PlatformError> {
+    let ui = AppWindow::new()?;
+    let settings = load_settings();
+
+    let max_parallel = std::thread::available_parallelism()
+        .map(|n| n.get() / 2)
+        .unwrap_or(2)
+        .clamp(2, 4);
+    let shared = Arc::new(Shared {
+        setup_done: (Mutex::new(false), Condvar::new()),
+        free_slots: (Mutex::new(max_parallel), Condvar::new()),
+        max_parallel,
+        cancelled: Mutex::new(HashSet::new()),
+        running: Mutex::new(HashMap::new()),
+    });
+
+    let labels: Vec<SharedString> = QUALITIES.iter().map(|q| q.0.into()).collect();
+    ui.set_qualities(ModelRc::new(VecModel::from(labels)));
+    ui.set_quality_index(settings.quality.filter(|&i| i < QUALITIES.len()).unwrap_or(DEFAULT_QUALITY) as i32);
+    let browsers: Vec<SharedString> = BROWSERS.iter().map(|b| (*b).into()).collect();
+    ui.set_browsers(ModelRc::new(VecModel::from(browsers)));
+    ui.set_browser_index(settings.browser.filter(|&i| i < BROWSERS.len()).unwrap_or(0) as i32);
+    ui.set_save_dir(settings.save_dir.unwrap_or_else(default_save_dir).into());
+    ui.set_on_top(settings.on_top.unwrap_or(false));
+    ui.set_jobs(ModelRc::new(VecModel::<Job>::default()));
+
+    let next_id = Rc::new(RefCell::new(1i32));
+    // A download waiting for the playlist / channel question to be answered.
+    let pending: Rc<RefCell<Option<Request>>> = Rc::new(RefCell::new(None));
+
+    let start_job = {
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        let next_id = next_id.clone();
+        Rc::new(move |req: Request| {
+            let Some(ui) = weak.upgrade() else { return };
+            let id = {
+                let mut n = next_id.borrow_mut();
+                *n += 1;
+                *n
+            };
+            with_jobs(&ui, |jobs| {
+                jobs.insert(0, Job {
+                    id,
+                    title: req.url.clone().into(),
+                    status: "Starting…".into(),
+                    progress: 0.0,
+                    active: true,
+                    failed: false,
+                });
+            });
+            ui.set_url("".into());
+            let weak = weak.clone();
+            let shared = shared.clone();
+            std::thread::spawn(move || run_job(weak, shared, id, req));
+        })
+    };
+
+    ui.on_download({
+        let weak = ui.as_weak();
+        let pending = pending.clone();
+        let start_job = start_job.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(url) = extract_url(&ui.get_url()) else {
+                ui.set_status("Paste a video link first.".into());
+                ui.set_status_ok(false);
+                return;
+            };
+            let q = QUALITIES[(ui.get_quality_index().max(0) as usize).min(QUALITIES.len() - 1)];
+            let b = (ui.get_browser_index().max(0) as usize).min(BROWSERS.len() - 1);
+            let mut req = Request {
+                url: url.clone(),
+                out_dir: ui.get_save_dir().to_string(),
+                height: q.1.to_string(),
+                audio: q.2.to_string(),
+                playlist: false,
+                browser: (b > 0).then(|| BROWSERS[b].to_string()),
+            };
+
+            if url_is_youtube_channel(&url) {
+                req.playlist = true;
+                *pending.borrow_mut() = Some(req);
+                ui.set_dialog_title("This link is a whole channel".into());
+                ui.set_dialog_text("Downloading it gets every video on the channel. That can be hundreds of files and many gigabytes.".into());
+                ui.set_dialog_primary("Download the whole channel".into());
+                ui.set_dialog_secondary("".into());
+                ui.set_dialog_visible(true);
+            } else if url_has_playlist(&url) {
+                *pending.borrow_mut() = Some(req);
+                ui.set_dialog_title("This link contains a playlist".into());
+                ui.set_dialog_text("Download every video in the playlist (saved to its own folder), or only this one video?".into());
+                ui.set_dialog_primary("Whole playlist".into());
+                ui.set_dialog_secondary("Just this video".into());
+                ui.set_dialog_visible(true);
+            } else {
+                start_job(req);
+            }
+        }
+    });
+
+    ui.on_dialog_result({
+        let weak = ui.as_weak();
+        let pending = pending.clone();
+        let start_job = start_job.clone();
+        move |choice| {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_dialog_visible(false);
+            let Some(mut req) = pending.borrow_mut().take() else { return };
+            match choice {
+                1 => req.playlist = true,
+                2 => req.playlist = false,
+                _ => return,
+            }
+            start_job(req);
+        }
+    });
+
+    ui.on_job_action({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |id| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_jobs(&ui, |jobs| {
+                let Some(row) = (0..jobs.row_count()).find(|&i| jobs.row_data(i).map(|j| j.id) == Some(id)) else { return };
+                let mut job = jobs.row_data(row).unwrap();
+                if job.active {
+                    shared.cancelled.lock().unwrap().insert(id);
+                    if let Some(pid) = shared.running.lock().unwrap().get(&id).copied() {
+                        kill_tree(pid);
+                    }
+                    job.status = "Cancelling…".into();
+                    jobs.set_row_data(row, job);
+                } else {
+                    jobs.remove(row);
+                }
+            });
+        }
+    });
+
+    ui.on_clear_finished({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_jobs(&ui, |jobs| {
+                for i in (0..jobs.row_count()).rev() {
+                    if jobs.row_data(i).map(|j| !j.active).unwrap_or(false) {
+                        jobs.remove(i);
+                    }
+                }
+            });
+        }
+    });
+
+    ui.on_browse({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut dialog = rfd::FileDialog::new().set_title("Choose where to save downloads");
+            let current = PathBuf::from(ui.get_save_dir().as_str());
+            if current.is_dir() {
+                dialog = dialog.set_directory(current);
+            }
+            if let Some(dir) = dialog.pick_folder() {
+                ui.set_save_dir(dir.to_string_lossy().into_owned().into());
+                save_settings(&ui);
+            }
+        }
+    });
+
+    ui.on_open_folder({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let dir = ui.get_save_dir().to_string();
+            let _ = std::fs::create_dir_all(&dir);
+            if let Err(e) = open::that(&dir) {
+                append_log(&ui, &format!("Couldn't open the folder: {e}"));
+            }
+        }
+    });
+
+    ui.on_settings_changed({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                save_settings(&ui);
+            }
+        }
+    });
+
+    start_setup(ui.as_weak(), shared.clone());
+
+    // A link passed on the command line starts downloading straight away.
+    if let Some(url) = std::env::args().nth(1).and_then(|a| extract_url(&a)) {
+        ui.set_url(url.into());
+        ui.invoke_download();
+    }
+
+    let result = ui.run();
+
+    // Don't leave downloads running after the window closes.
+    for pid in shared.running.lock().unwrap().values() {
+        kill_tree(*pid);
+    }
+    result
+}

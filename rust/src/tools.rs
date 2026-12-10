@@ -1,0 +1,329 @@
+//! Finds, downloads and updates the two helper programs: yt-dlp and ffmpeg.
+
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+const EXE: &str = if cfg!(windows) { ".exe" } else { "" };
+
+pub fn app_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("YtDownloader")
+}
+
+fn ytdlp_dir() -> PathBuf {
+    app_dir().join("yt-dlp")
+}
+
+/// Release asset holding the unpacked ("onedir") yt-dlp build for this system.
+/// The unpacked build starts much faster than the single-file one.
+fn ytdlp_asset() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Some("yt-dlp_win.zip"),
+        ("linux", "x86_64") => Some("yt-dlp_linux.zip"),
+        ("linux", "aarch64") => Some("yt-dlp_linux_aarch64.zip"),
+        ("macos", _) => Some("yt-dlp_macos.zip"),
+        _ => None,
+    }
+}
+
+/// The yt-dlp executable inside its folder, whatever this system's build calls it.
+pub fn ytdlp_path() -> Option<PathBuf> {
+    let dir = ytdlp_dir();
+    ["yt-dlp.exe", "yt-dlp_linux", "yt-dlp_linux_aarch64", "yt-dlp_macos", "yt-dlp"]
+        .iter()
+        .map(|n| dir.join(n))
+        .find(|p| p.is_file())
+}
+
+pub fn ytdlp_version() -> Option<String> {
+    fs::read_to_string(ytdlp_dir().join("VERSION.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+fn local_ffmpeg() -> PathBuf {
+    app_dir().join(format!("ffmpeg{EXE}"))
+}
+
+/// ffmpeg next to the app, already on the system, or the copy this app downloaded.
+pub fn find_ffmpeg() -> Option<PathBuf> {
+    let name = format!("ffmpeg{EXE}");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(&name));
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&paths).map(|d| d.join(&name)));
+    }
+    if cfg!(target_os = "macos") {
+        // Apps started from Finder don't inherit the shell's PATH.
+        candidates.push("/opt/homebrew/bin/ffmpeg".into());
+        candidates.push("/usr/local/bin/ffmpeg".into());
+    }
+    candidates.push(local_ffmpeg());
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn agent(follow_redirects: bool) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .try_proxy_from_env(true)
+        .redirects(if follow_redirects { 8 } else { 0 })
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(60))
+        .user_agent("YtDownloader/1.0")
+        .build()
+}
+
+fn download(url: &str, dest: &Path) -> Res<()> {
+    let resp = agent(true).get(url).call()?;
+    let mut file = File::create(dest)?;
+    io::copy(&mut resp.into_reader(), &mut file)?;
+    Ok(())
+}
+
+/// Latest yt-dlp version, read from GitHub's "latest release" redirect.
+fn latest_ytdlp_tag(asset: &str) -> Res<String> {
+    let url = format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}");
+    let resp = agent(false).head(&url).call()?;
+    let location = resp.header("location").unwrap_or_default().to_string();
+    let tag = location
+        .split("/releases/download/")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| format!("unexpected response from GitHub (HTTP {})", resp.status()))?;
+    Ok(tag.to_string())
+}
+
+fn stamp_file() -> PathBuf {
+    app_dir().join("last-update-check.txt")
+}
+
+fn younger_than(path: &Path, max_age: Duration) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .map(|age| age < max_age)
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn make_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+}
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) {}
+
+fn unzip(zip_path: &Path, dest: &Path) -> Res<()> {
+    let mut archive = zip::ZipArchive::new(File::open(zip_path)?)?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let Some(rel) = entry.enclosed_name() else { continue };
+        let out = dest.join(rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&out)?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        io::copy(&mut entry, &mut File::create(&out)?)?;
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&out, fs::Permissions::from_mode(mode));
+        }
+    }
+    Ok(())
+}
+
+fn install_ytdlp(asset: &str, tag: Option<&str>) -> Res<()> {
+    let url = match tag {
+        Some(t) => format!("https://github.com/yt-dlp/yt-dlp/releases/download/{t}/{asset}"),
+        None => format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}"),
+    };
+    let base = app_dir();
+    let zip_path = base.join("yt-dlp-download.zip");
+    let staging = base.join("yt-dlp.new");
+    let old = base.join("yt-dlp.old");
+    let target = ytdlp_dir();
+
+    let result = (|| -> Res<()> {
+        download(&url, &zip_path)?;
+        let _ = fs::remove_dir_all(&staging);
+        unzip(&zip_path, &staging)?;
+        let exe = ["yt-dlp.exe", "yt-dlp_linux", "yt-dlp_linux_aarch64", "yt-dlp_macos", "yt-dlp"]
+            .iter()
+            .map(|n| staging.join(n))
+            .find(|p| p.is_file())
+            .ok_or("yt-dlp program missing from the release zip")?;
+        make_executable(&exe);
+        fs::write(staging.join("VERSION.txt"), tag.unwrap_or("unknown"))?;
+
+        // Swap folders by renaming, and put the old copy back if the swap fails.
+        let _ = fs::remove_dir_all(&old);
+        if target.exists() {
+            fs::rename(&target, &old)?;
+        }
+        if let Err(e) = fs::rename(&staging, &target) {
+            if old.exists() && !target.exists() {
+                let _ = fs::rename(&old, &target);
+            }
+            return Err(e.into());
+        }
+        Ok(())
+    })();
+
+    let _ = fs::remove_file(&zip_path);
+    let _ = fs::remove_dir_all(&staging);
+    let _ = fs::remove_dir_all(&old);
+    result
+}
+
+pub fn ensure_ytdlp(log: &dyn Fn(String)) -> Res<()> {
+    fs::create_dir_all(app_dir())?;
+    let current = ytdlp_path().map(|_| ytdlp_version().unwrap_or_else(|| "unknown".into()));
+
+    if let Some(cur) = &current {
+        if younger_than(&stamp_file(), Duration::from_secs(24 * 3600)) {
+            log(format!("yt-dlp {cur} (already checked for updates today)."));
+            return Ok(());
+        }
+    }
+
+    let asset = ytdlp_asset().ok_or("yt-dlp has no ready-made build for this kind of computer")?;
+    let latest = match latest_ytdlp_tag(asset) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            log(format!("Update check failed: {e}"));
+            None
+        }
+    };
+
+    match (&current, &latest) {
+        (None, _) => {
+            log("Downloading yt-dlp…".into());
+            install_ytdlp(asset, latest.as_deref())?;
+            log("yt-dlp installed.".into());
+        }
+        (Some(cur), Some(new)) if cur != new => {
+            log(format!("Updating yt-dlp {cur} → {new}…"));
+            match install_ytdlp(asset, Some(new)) {
+                Ok(()) => log(format!("yt-dlp {new} installed.")),
+                Err(e) => log(format!("yt-dlp update failed ({e}); keeping {cur}.")),
+            }
+        }
+        (Some(cur), _) => log(format!("yt-dlp {cur} is up to date.")),
+    }
+
+    if latest.is_some() {
+        let _ = fs::write(stamp_file(), "checked");
+    }
+    Ok(())
+}
+
+/// Where to get a ready-made ffmpeg for this system: (url, kind).
+fn ffmpeg_source() -> Option<(&'static str, &'static str)> {
+    const YTDLP_BUILDS: &str = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest";
+    const MAC_BUILDS: &str = "https://github.com/eugeneware/ffmpeg-static/releases/latest/download";
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Some((const_format(YTDLP_BUILDS, "ffmpeg-master-latest-win64-gpl.zip"), "zip")),
+        ("linux", "x86_64") => Some((const_format(YTDLP_BUILDS, "ffmpeg-master-latest-linux64-gpl.tar.xz"), "tar.xz")),
+        ("linux", "aarch64") => Some((const_format(YTDLP_BUILDS, "ffmpeg-master-latest-linuxarm64-gpl.tar.xz"), "tar.xz")),
+        ("macos", "aarch64") => Some((const_format(MAC_BUILDS, "ffmpeg-darwin-arm64.gz"), "gz")),
+        ("macos", "x86_64") => Some((const_format(MAC_BUILDS, "ffmpeg-darwin-x64.gz"), "gz")),
+        _ => None,
+    }
+}
+
+fn const_format(base: &str, file: &str) -> &'static str {
+    Box::leak(format!("{base}/{file}").into_boxed_str())
+}
+
+fn extract_ffmpeg(archive: &Path, kind: &str, dest: &Path) -> Res<()> {
+    let wanted = format!("bin/ffmpeg{EXE}");
+    match kind {
+        "zip" => {
+            let mut zip = zip::ZipArchive::new(File::open(archive)?)?;
+            let name = zip
+                .file_names()
+                .find(|n| n.ends_with(&wanted))
+                .map(str::to_string)
+                .ok_or("ffmpeg not found inside the download")?;
+            io::copy(&mut zip.by_name(&name)?, &mut File::create(dest)?)?;
+        }
+        "tar.xz" => {
+            let mut tar = tar::Archive::new(xz2::read::XzDecoder::new(File::open(archive)?));
+            let mut found = false;
+            for entry in tar.entries()? {
+                let mut entry = entry?;
+                if entry.path()?.to_string_lossy().ends_with(&wanted) {
+                    io::copy(&mut entry, &mut File::create(dest)?)?;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err("ffmpeg not found inside the download".into());
+            }
+        }
+        _ => {
+            let mut gz = flate2::read::GzDecoder::new(File::open(archive)?);
+            let mut out = File::create(dest)?;
+            let mut buf = [0u8; 1 << 16];
+            loop {
+                let n = gz.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                io::Write::write_all(&mut out, &buf[..n])?;
+            }
+        }
+    }
+    make_executable(dest);
+    Ok(())
+}
+
+pub fn ensure_ffmpeg(log: &dyn Fn(String)) -> Res<()> {
+    let local = local_ffmpeg();
+    match find_ffmpeg() {
+        Some(p) if p != local => {
+            log(format!("Using ffmpeg at {}.", p.display()));
+            return Ok(());
+        }
+        Some(_) if younger_than(&local, Duration::from_secs(30 * 24 * 3600)) => {
+            log("ffmpeg is current.".into());
+            return Ok(());
+        }
+        Some(_) => log("ffmpeg is over 30 days old — refreshing…".into()),
+        None => log("ffmpeg not found — downloading (large, one-time)…".into()),
+    }
+
+    let (url, kind) = ffmpeg_source().ok_or("no ready-made ffmpeg for this kind of computer; please install ffmpeg")?;
+    fs::create_dir_all(app_dir())?;
+    let archive = app_dir().join("ffmpeg-download.tmp");
+    let staged = app_dir().join("ffmpeg.new");
+
+    let result = (|| -> Res<()> {
+        download(url, &archive)?;
+        log("Extracting ffmpeg…".into());
+        extract_ffmpeg(&archive, kind, &staged)?;
+        let _ = fs::remove_file(&local);
+        fs::rename(&staged, &local)?;
+        Ok(())
+    })();
+    let _ = fs::remove_file(&archive);
+    let _ = fs::remove_file(&staged);
+    result?;
+    log("ffmpeg ready.".into());
+    Ok(())
+}

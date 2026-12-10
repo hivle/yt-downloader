@@ -1,0 +1,417 @@
+import { LineEdit, ComboBox, ScrollView, Switch, Palette } from "std-widgets.slint";
+
+export struct Job {
+    id: int,
+    title: string,
+    status: string,
+    progress: float,   // 0..1
+    active: bool,
+    failed: bool,
+}
+
+global Theme {
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <brush> bg: dark ? #0f1115 : #f4f5f8;
+    out property <brush> card: dark ? #191c23 : #ffffff;
+    out property <brush> card-border: dark ? #262a34 : #e3e6ec;
+    out property <brush> soft: dark ? #232733 : #eef0f5;
+    out property <brush> soft-hover: dark ? #2d3240 : #e3e6ee;
+    out property <brush> text: dark ? #eef0f4 : #1b1f29;
+    out property <brush> muted: dark ? #8f97a8 : #6b7280;
+    out property <brush> accent: #6d5dfc;
+    out property <brush> accent-hover: #5b4be6;
+    out property <brush> ok: dark ? #34d399 : #059669;
+    out property <brush> err: dark ? #f87171 : #dc2626;
+}
+
+component Btn inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    in property <length> font-size: 13px;
+    callback clicked;
+
+    height: 34px;
+    min-width: label.preferred-width + 28px;
+    horizontal-stretch: 0;
+    border-radius: 9px;
+    opacity: root.enabled ? 1 : 0.5;
+    background: root.primary
+        ? (ta.has-hover ? Theme.accent-hover : Theme.accent)
+        : (ta.has-hover ? Theme.soft-hover : Theme.soft);
+    animate background { duration: 120ms; }
+
+    label := Text {
+        text: root.text;
+        color: root.primary ? white : Theme.text;
+        font-size: root.font-size;
+        font-weight: root.primary ? 600 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Label inherits Text {
+    color: Theme.muted;
+    font-size: 12px;
+}
+
+component JobCard inherits Rectangle {
+    in property <Job> job;
+    callback action;
+
+    height: 68px;
+    border-radius: 12px;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.card-border;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 8px;
+        spacing: 8px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 7px;
+            Text {
+                text: root.job.title;
+                color: Theme.text;
+                font-size: 13px;
+                font-weight: 600;
+                overflow: elide;
+            }
+            Rectangle {
+                height: 5px;
+                border-radius: 2.5px;
+                background: Theme.soft;
+                Rectangle {
+                    x: 0;
+                    width: parent.width * clamp(root.job.progress, 0, 1);
+                    height: parent.height;
+                    border-radius: 2.5px;
+                    background: root.job.failed ? Theme.err
+                        : (root.job.active ? Theme.accent : Theme.ok);
+                    animate width { duration: 250ms; easing: ease-out; }
+                }
+            }
+            Text {
+                text: root.job.status;
+                color: root.job.failed ? Theme.err : Theme.muted;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Btn {
+                text: root.job.active ? "Cancel" : "Remove";
+                font-size: 12px;
+                height: 28px;
+                clicked => { root.action(); }
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "YT Downloader";
+    preferred-width: 540px;
+    preferred-height: 680px;
+    min-width: 420px;
+    min-height: 460px;
+    background: Theme.bg;
+    always-on-top: root.on-top;
+
+    in-out property <string> url;
+    in property <[string]> qualities;
+    in-out property <int> quality-index;
+    in property <[string]> browsers;
+    in-out property <int> browser-index;
+    in property <string> save-dir;
+    in-out property <bool> on-top;
+    in property <string> status: "Starting…";
+    in property <bool> status-ok: true;
+    in property <[Job]> jobs;
+    in property <string> log;
+    in-out property <bool> show-log;
+
+    // Modal question (playlist / channel).
+    in property <bool> dialog-visible;
+    in property <string> dialog-title;
+    in property <string> dialog-text;
+    in property <string> dialog-primary;
+    in property <string> dialog-secondary;   // empty = hidden
+
+    callback download();
+    callback browse();
+    callback open-folder();
+    callback job-action(int);
+    callback clear-finished();
+    callback settings-changed();
+    callback dialog-result(int);   // 0 = cancel, 1 = primary, 2 = secondary
+
+    VerticalLayout {
+        padding: 18px;
+        spacing: 14px;
+
+        // Header
+        HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "YT Downloader";
+                    color: Theme.text;
+                    font-size: 21px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: root.status;
+                    color: root.status-ok ? Theme.muted : Theme.err;
+                    font-size: 12px;
+                    overflow: elide;
+                }
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    Label { text: "Always on top"; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Switch {
+                        checked <=> root.on-top;
+                        toggled => { root.settings-changed(); }
+                    }
+                }
+            }
+        }
+
+        // Input card
+        Rectangle {
+            border-radius: 14px;
+            background: Theme.card;
+            border-width: 1px;
+            border-color: Theme.card-border;
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    url-input := LineEdit {
+                        horizontal-stretch: 1;
+                        height: 36px;
+                        placeholder-text: "Paste a video link (YouTube, X, TikTok, Bilibili, Vimeo…)";
+                        text <=> root.url;
+                        accepted => { root.download(); }
+                    }
+                    Btn {
+                        text: "Paste";
+                        height: 36px;
+                        clicked => {
+                            url-input.focus();
+                            url-input.select-all();
+                            url-input.paste();
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        spacing: 5px;
+                        Label { text: "Quality"; }
+                        ComboBox {
+                            height: 34px;
+                            model: root.qualities;
+                            current-index <=> root.quality-index;
+                            selected => { root.settings-changed(); }
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 5px;
+                        Label { text: "Sign-in from browser"; }
+                        ComboBox {
+                            height: 34px;
+                            model: root.browsers;
+                            current-index <=> root.browser-index;
+                            selected => { root.settings-changed(); }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 5px;
+                    Label { text: "Save to"; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 34px;
+                            border-radius: 9px;
+                            background: Theme.soft;
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                Text {
+                                    text: root.save-dir;
+                                    color: Theme.text;
+                                    font-size: 13px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                        Btn { text: "Change"; clicked => { root.browse(); } }
+                        Btn { text: "Open"; clicked => { root.open-folder(); } }
+                    }
+                }
+
+                Btn {
+                    text: "Download";
+                    primary: true;
+                    height: 40px;
+                    font-size: 14px;
+                    clicked => { root.download(); }
+                }
+            }
+        }
+
+        // Downloads header
+        HorizontalLayout {
+            Text {
+                text: "Downloads";
+                color: Theme.text;
+                font-size: 14px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                Btn {
+                    text: root.show-log ? "Hide log" : "Show log";
+                    font-size: 12px;
+                    height: 28px;
+                    clicked => { root.show-log = !root.show-log; }
+                }
+                Btn {
+                    text: "Clear finished";
+                    font-size: 12px;
+                    height: 28px;
+                    clicked => { root.clear-finished(); }
+                }
+            }
+        }
+
+        // Downloads list / empty state
+        Rectangle {
+            vertical-stretch: 1;
+            min-height: 90px;
+            if root.jobs.length == 0: VerticalLayout {
+                alignment: center;
+                spacing: 4px;
+                Text {
+                    text: "No downloads yet";
+                    color: Theme.muted;
+                    font-size: 14px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "Paste a link above and press Download.";
+                    color: Theme.muted;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                }
+            }
+            if root.jobs.length > 0: ScrollView {
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 8px;
+                    padding-right: 4px;
+                    for job in root.jobs: JobCard {
+                        job: job;
+                        action => { root.job-action(job.id); }
+                    }
+                }
+            }
+        }
+
+        // Log
+        if root.show-log: Rectangle {
+            height: 130px;
+            border-radius: 12px;
+            background: Theme.soft;
+            clip: true;
+            ScrollView {
+                content-y: min(0px, self.visible-height - log-text.preferred-height - 20px);
+                VerticalLayout {
+                    padding: 10px;
+                    log-text := Text {
+                        text: root.log;
+                        color: Theme.muted;
+                        font-size: 11px;
+                        wrap: char-wrap;
+                    }
+                }
+            }
+        }
+    }
+
+    // Modal dialog
+    if root.dialog-visible: Rectangle {
+        background: #000000a0;
+        TouchArea { }   // swallow clicks behind the dialog
+        Rectangle {
+            width: min(parent.width - 48px, 420px);
+            height: dlg.preferred-height;
+            border-radius: 16px;
+            background: Theme.card;
+            border-width: 1px;
+            border-color: Theme.card-border;
+            drop-shadow-blur: 30px;
+            drop-shadow-color: #00000060;
+            dlg := VerticalLayout {
+                padding: 22px;
+                spacing: 12px;
+                Text {
+                    text: root.dialog-title;
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: root.dialog-text;
+                    color: Theme.muted;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+                Rectangle { height: 2px; }
+                Btn {
+                    text: root.dialog-primary;
+                    primary: true;
+                    clicked => { root.dialog-result(1); }
+                }
+                if root.dialog-secondary != "": Btn {
+                    text: root.dialog-secondary;
+                    clicked => { root.dialog-result(2); }
+                }
+                Btn {
+                    text: "Cancel";
+                    clicked => { root.dialog-result(0); }
+                }
+            }
+        }
+    }
+}
