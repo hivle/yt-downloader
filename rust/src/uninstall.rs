@@ -1,5 +1,6 @@
 //! Removes the app and everything it put on the computer. Downloaded videos
-//! are never touched. Only runs after the user confirms it in the window.
+//! are never touched, nor is an ffmpeg the user installed themselves. Only runs
+//! after the user confirms it in the window.
 
 use std::fs;
 use std::path::Path;
