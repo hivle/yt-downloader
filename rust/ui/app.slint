@@ -53,6 +53,35 @@ global Icons {
     out property <string> browser: "M 3.5 5 L 20.5 5 L 20.5 19 L 3.5 19 Z M 3.5 9 L 20.5 9 M 6 7 L 6.5 7 M 8.5 7 L 9 7";
 }
 
+// The small label that explains whatever the pointer is resting on. One is
+// drawn by the window; anything can fill it in.
+global Tip {
+    in-out property <string> text;
+    in-out property <length> x;     // centre of the thing pointed at
+    in-out property <length> y;     // its bottom edge
+    in-out property <length> top;   // its top edge
+}
+
+// A touch area that shows a label next to itself while the pointer is over it.
+component TipArea inherits TouchArea {
+    in property <string> tip;
+    changed has-hover => {
+        if (self.has-hover && self.tip != "") {
+            Tip.x = self.absolute-position.x + self.width / 2;
+            Tip.y = self.absolute-position.y + self.height;
+            Tip.top = self.absolute-position.y;
+            Tip.text = self.tip;
+        } else if (Tip.text == self.tip) {
+            Tip.text = "";
+        }
+    }
+    changed pressed => {
+        if (self.pressed) {
+            Tip.text = "";
+        }
+    }
+}
+
 // Button with words, and optionally an icon in front of them.
 component Btn inherits Rectangle {
     in property <string> text;
@@ -61,11 +90,17 @@ component Btn inherits Rectangle {
     in property <bool> lit;   // highlighted: there is something for this button to act on
     in property <bool> enabled: true;
     in property <bool> fill;   // take the size it is given instead of growing with its words
+    in property <string> tip;  // shown beside the button while the pointer rests on it
     in property <length> font-size: 13px;
     callback clicked;
     property <brush> ink: !root.enabled ? Theme.muted
         : (root.primary || root.lit) ? white
         : Theme.text;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { ta.clicked(); }
 
     height: 34px;
     min-width: root.fill ? 0px : content.preferred-width + 28px;
@@ -75,10 +110,19 @@ component Btn inherits Rectangle {
         // A lit button looks the same wherever it is: solid, with the glow.
         : (root.primary || root.lit) ? (ta.has-hover ? Theme.accent-hover : Theme.accent)
         : (ta.has-hover ? Theme.soft-hover : Theme.soft);
-    // While lit, the border and the glow around the button breathe between two
-    // colours. The animation only runs while a button is lit.
+    // When a button lights up, its border and glow breathe between two colours
+    // three times to catch the eye, then hold still, so that a lit button does
+    // not keep the computer redrawing the window for as long as it stays lit.
     property <bool> glowing: root.lit && root.enabled;
-    property <float> pulse: root.glowing ? 0.5 + 0.5 * sin(animation-tick() / 1ms * 0.3deg) : 0;
+    property <bool> pulsing;
+    init => { root.pulsing = root.glowing; }
+    changed glowing => { root.pulsing = root.glowing; }
+    Timer {
+        interval: 3.6s;
+        running: root.pulsing;
+        triggered => { root.pulsing = false; }
+    }
+    property <float> pulse: root.pulsing ? 0.5 + 0.5 * sin(animation-tick() / 1ms * 0.3deg) : 0.5;
     property <color> glow-color: #6d5dfc.mix(#ff5fb0, root.pulse);
     border-width: root.glowing ? 2px : 0px;
     border-color: #a99bff.mix(#ff9ad5, root.pulse);
@@ -110,24 +154,33 @@ component Btn inherits Rectangle {
             vertical-alignment: center;
         }
     }
-    ta := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+    // Stays live while the button is disabled, so its label can still explain why.
+    ta := TipArea {
+        tip: root.tip;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
     }
 }
 
-// Square button showing only an icon. What it does is explained in the status
-// bar while the pointer is over it.
+// Square button showing only an icon. Its label appears beside it while the
+// pointer rests on it, and is what a screen reader announces.
 component IconBtn inherits Rectangle {
     in property <string> icon;
+    in property <string> tip;
     in property <bool> danger;         // turns red on hover (delete)
     in property <bool> flat;           // no background until hovered (header)
     in property <bool> active;         // switched on (pin)
     in property <bool> shown: true;
     in property <length> size: 34px;
-    out property <bool> hovered: ta.has-hover;
     callback clicked;
+
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-action-default => { root.clicked(); }
 
     width: root.shown ? root.size : 0px;
     height: root.size;
@@ -148,7 +201,8 @@ component IconBtn inherits Rectangle {
         stroke-width: 1.5px;
         fill: transparent;
     }
-    ta := TouchArea {
+    ta := TipArea {
+        tip: root.tip;
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
@@ -193,6 +247,7 @@ component JobCard inherits Rectangle {
     callback show;     // show the saved file in its folder
     callback retry;    // try a failed download again
     callback detail;   // show the full error of a failed download
+    property <bool> playable: root.job.has-file && !root.job.active;
 
     height: 64px;
     border-radius: 12px;
@@ -204,27 +259,43 @@ component JobCard inherits Rectangle {
         spacing: 10px;
         VerticalLayout {
             alignment: center;
+            // The picture. On a finished download, pressing it plays the file.
             Rectangle {
                 width: 72px;
                 height: 44px;
                 border-radius: 7px;
                 clip: true;
                 background: Theme.soft;
-                if !root.job.has-thumb: Path {
-                    width: 18px;
-                    height: 18px;
-                    viewbox-width: 24;
-                    viewbox-height: 24;
-                    commands: Icons.play;
-                    stroke: Theme.muted;
-                    stroke-width: 1.5px;
-                    fill: transparent;
-                }
+                accessible-role: button;
+                accessible-label: "Play";
+                accessible-enabled: root.playable;
+                accessible-action-default => { root.play(); }
                 if root.job.has-thumb: Image {
                     width: 100%;
                     height: 100%;
                     source: root.job.thumb;
                     image-fit: cover;
+                }
+                if root.playable && thumb-ta.has-hover && root.job.has-thumb: Rectangle {
+                    background: #00000070;
+                }
+                // The play mark: always on a playable row without a picture,
+                // and over the picture while the pointer is on it.
+                if root.playable && (!root.job.has-thumb || thumb-ta.has-hover): Path {
+                    width: 18px;
+                    height: 18px;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    commands: Icons.play;
+                    stroke: root.job.has-thumb ? white : (thumb-ta.has-hover ? Theme.accent : Theme.text);
+                    stroke-width: 1.6px;
+                    fill: root.job.has-thumb ? white : transparent;
+                }
+                thumb-ta := TipArea {
+                    tip: root.playable ? "Play" : "";
+                    enabled: root.playable;
+                    mouse-cursor: pointer;
+                    clicked => { root.play(); }
                 }
             }
         }
@@ -239,22 +310,19 @@ component JobCard inherits Rectangle {
                 font-weight: 600;
                 overflow: elide;
             }
-            ProgressLine {
+            // Gone once the download is complete: the line below says what was saved.
+            if root.job.active || root.job.failed || root.job.progress < 1: ProgressLine {
                 value: root.job.progress;
-                fill: root.job.failed ? Theme.err : (root.job.active ? Theme.accent : Theme.ok);
+                fill: root.job.failed ? Theme.err : Theme.accent;
             }
             Text {
-                // While the pointer is over an icon, say what that icon does.
-                text: act.hovered ? (root.job.active ? "Cancel this download" : "Remove from the list")
-                    : play-btn.hovered ? "Play"
-                    : show-btn.hovered ? "Show in folder"
-                    : retry-btn.hovered ? "Try again"
-                    : root.job.status;
-                color: (root.job.failed && !act.hovered && !retry-btn.hovered) ? Theme.err : Theme.muted;
+                text: root.job.status;
+                color: root.job.failed ? Theme.err : Theme.muted;
                 font-size: 11px;
                 overflow: elide;
                 // A failed row's message opens the full details.
-                if root.job.failed: TouchArea {
+                if root.job.failed: TipArea {
+                    tip: "Show the full error";
                     mouse-cursor: pointer;
                     clicked => { root.detail(); }
                 }
@@ -265,28 +333,20 @@ component JobCard inherits Rectangle {
             spacing: 2px;
             VerticalLayout {
                 alignment: center;
-                play-btn := IconBtn {
-                    icon: Icons.play;
-                    flat: true;
-                    size: 30px;
-                    shown: root.job.has-file && !root.job.active;
-                    clicked => { root.play(); }
-                }
-            }
-            VerticalLayout {
-                alignment: center;
-                show-btn := IconBtn {
+                IconBtn {
                     icon: Icons.folder;
+                    tip: "Show in folder";
                     flat: true;
                     size: 30px;
-                    shown: root.job.has-file && !root.job.active;
+                    shown: root.playable;
                     clicked => { root.show(); }
                 }
             }
             VerticalLayout {
                 alignment: center;
-                retry-btn := IconBtn {
+                IconBtn {
                     icon: Icons.retry;
+                    tip: "Try again";
                     flat: true;
                     size: 30px;
                     shown: root.job.failed && root.job.can-retry && !root.job.active;
@@ -295,8 +355,9 @@ component JobCard inherits Rectangle {
             }
             VerticalLayout {
                 alignment: center;
-                act := IconBtn {
+                IconBtn {
                     icon: root.job.active ? Icons.stop : Icons.cross;
+                    tip: root.job.active ? "Cancel" : "Remove from the list";
                     flat: true;
                     size: 30px;
                     clicked => { root.action(); }
@@ -311,8 +372,14 @@ component QualityChip inherits Rectangle {
     in property <string> text;
     in property <[string]> options;
     in property <int> current;
-    out property <bool> hovered: ta.has-hover;
+    in property <bool> can-expand;   // offer the switch between the short and the full list
+    in property <bool> expanded;
     callback picked(int);
+    callback toggle-expand();
+
+    accessible-role: button;
+    accessible-label: "Quality: " + root.text;
+    accessible-action-default => { menu.show(); }
 
     height: 34px;
     width: label.preferred-width + 22px;
@@ -324,7 +391,8 @@ component QualityChip inherits Rectangle {
         font-size: 12px;
         font-weight: 600;
     }
-    ta := TouchArea {
+    ta := TipArea {
+        tip: "Quality";
         mouse-cursor: pointer;
         clicked => { menu.show(); }
     }
@@ -358,6 +426,32 @@ component QualityChip inherits Rectangle {
                     row := TouchArea {
                         mouse-cursor: pointer;
                         clicked => { root.picked(i); }
+                    }
+                }
+                if root.can-expand: Rectangle {
+                    height: 9px;
+                    Rectangle {
+                        x: 6px;
+                        width: parent.width - 12px;
+                        height: 1px;
+                        background: Theme.card-border;
+                    }
+                }
+                if root.can-expand: Rectangle {
+                    height: 30px;
+                    border-radius: 7px;
+                    background: more.has-hover ? Theme.soft-hover : transparent;
+                    Text {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        text: root.expanded ? "Fewer choices" : "All resolutions…";
+                        color: Theme.muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                    more := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.toggle-expand(); }
                     }
                 }
             }
@@ -432,6 +526,7 @@ export component AppWindow inherits Window {
     changed sign-in-on => { root.browser-index = root.sign-in-on ? 0 : 1; }
     changed browser-index => { root.sign-in-on = root.browser-index == 0; }
     in property <string> save-dir;
+    in property <string> save-dir-short;   // its last folders, which is the part that matters
     in-out property <bool> on-top;
     in property <string> status: "Starting…";
     in property <bool> status-ok: true;
@@ -444,6 +539,9 @@ export component AppWindow inherits Window {
 
     // Mini mode: a small always-on-top strip.
     in property <bool> mini;
+    // The thing a label was pointing at may be gone after these.
+    changed mini => { Tip.text = ""; }
+    changed dialog-visible => { Tip.text = ""; }
     in property <string> mini-status: "Ready";
     in property <float> mini-progress;
     in property <bool> mini-failed;   // everything has stopped and something failed
@@ -506,14 +604,6 @@ export component AppWindow inherits Window {
     callback settings-changed();
     callback dialog-result(int);   // 0 = cancel, 1 = primary, 2 = secondary
 
-    // What the two header icons do, shown in the status bar while hovered.
-    property <string> header-hint: pin.hovered ? "Keep this window above other windows"
-        : mini-btn.hovered ? (root.mini ? "Back to the full window" : "Mini mode: a small strip that stays on top")
-        : win-min.hovered ? (root.tray-available ? "Hide to the system tray (click the tray icon to bring it back)" : "Minimize")
-        : win-max.hovered ? "Maximize"
-        : win-close.hovered ? "Close"
-        : "";
-
     VerticalLayout {
         padding: 0px;
         spacing: 0px;
@@ -538,6 +628,7 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     alignment: center;
                     pin := IconBtn {
+                        tip: root.on-top ? "Stop keeping on top" : "Keep on top";
                         icon: Icons.pin;
                         flat: true;
                         size: 26px;
@@ -553,6 +644,7 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     alignment: center;
                     mini-btn := IconBtn {
+                        tip: root.mini ? "Full window" : "Mini mode";
                         icon: root.mini ? Icons.expand : Icons.shrink;
                         flat: true;
                         size: 26px;
@@ -563,6 +655,7 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     alignment: center;
                     win-min := IconBtn {
+                        tip: root.tray-available ? "Hide to the tray" : "Minimize";
                         icon: Icons.minimize;
                         flat: true;
                         size: 26px;
@@ -573,6 +666,7 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     alignment: center;
                     win-max := IconBtn {
+                        tip: "Maximize";
                         icon: Icons.maximize;
                         flat: true;
                         size: 26px;
@@ -583,6 +677,7 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     alignment: center;
                     win-close := IconBtn {
+                        tip: "Close";
                         icon: Icons.cross;
                         flat: true;
                         danger: true;
@@ -615,6 +710,7 @@ export component AppWindow inherits Window {
                 primary: true;
                 lit: root.clipboard-label != "";
                 enabled: root.clipboard-label != "";
+                tip: root.clipboard-label != "" ? "" : "Copy a video link first";
                 height: 40px;
                 font-size: 14px;
                 clicked => { root.download-from-clipboard(); }
@@ -625,12 +721,12 @@ export component AppWindow inherits Window {
                 spacing: 8px;
                 Text {
                     horizontal-stretch: 1;
-                    text: root.header-hint != "" ? root.header-hint : root.mini-status;
-                    color: (root.header-hint == "" && root.mini-failed) ? Theme.err : Theme.muted;
+                    text: root.mini-status;
+                    color: root.mini-failed ? Theme.err : Theme.muted;
                     font-size: 11px;
                     overflow: elide;
                 }
-                if root.header-hint == "" && root.mini-progress > 0 && root.mini-progress < 1: Text {
+                if root.mini-progress > 0 && root.mini-progress < 1: Text {
                     horizontal-stretch: 0;
                     text: round(root.mini-progress * 100) + "%";
                     color: Theme.accent;
@@ -705,12 +801,19 @@ export component AppWindow inherits Window {
                         text: root.quality-short;
                         options: root.qualities;
                         current: root.quality-index;
+                        can-expand: !root.audio-mode;
+                        expanded: root.show-all-qualities;
                         picked(i) => {
                             root.quality-index = i;
                             root.settings-changed();
                         }
+                        toggle-expand => {
+                            root.show-all-qualities = !root.show-all-qualities;
+                            root.qualities-mode-changed();
+                        }
                     }
                     audio-btn := IconBtn {
+                        tip: root.audio-mode ? "Audio only: on" : "Audio only";
                         icon: Icons.note;
                         active: root.audio-mode;
                         clicked => {
@@ -719,6 +822,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     gear := IconBtn {
+                        tip: "Settings";
                         icon: Icons.sliders;
                         active: root.show-settings;
                         clicked => { root.show-settings = !root.show-settings; }
@@ -737,32 +841,6 @@ export component AppWindow inherits Window {
                                 spacing: 8px;
                                 HorizontalLayout {
                                     spacing: 10px;
-                                    Caption { text: root.audio-mode ? "Audio" : "Quality"; width: 62px; vertical-alignment: center; }
-                                    ComboBox {
-                                        horizontal-stretch: 1;
-                                        height: 34px;
-                                        model: root.qualities;
-                                        current-index <=> root.quality-index;
-                                        selected => { root.settings-changed(); }
-                                    }
-                                    more-btn := IconBtn {
-                                        icon: Icons.more;
-                                        size: 34px;
-                                        active: root.show-all-qualities;
-                                        shown: !root.audio-mode;
-                                        clicked => {
-                                            root.show-all-qualities = !root.show-all-qualities;
-                                            root.qualities-mode-changed();
-                                        }
-                                    }
-                                }
-                                if root.quality-note != "": HorizontalLayout {
-                                    spacing: 10px;
-                                    Caption { text: ""; width: 62px; }
-                                    Caption { text: root.quality-note; horizontal-stretch: 1; overflow: elide; }
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
                                     Caption { text: "Save to"; width: 62px; vertical-alignment: center; }
                                     Rectangle {
                                         horizontal-stretch: 1;
@@ -774,7 +852,7 @@ export component AppWindow inherits Window {
                                         Text {
                                             x: 10px;
                                             width: parent.width - 20px;
-                                            text: root.save-dir;
+                                            text: root.save-dir-short;
                                             color: Theme.text;
                                             font-size: 12px;
                                             vertical-alignment: center;
@@ -782,11 +860,13 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     change := IconBtn {
+                        tip: "Change the folder";
                                         icon: Icons.folder;
                                         size: 34px;
                                         clicked => { root.browse(); }
                                     }
                                     open := IconBtn {
+                        tip: "Open the folder";
                                         icon: Icons.open;
                                         size: 34px;
                                         clicked => { root.open-folder(); }
@@ -845,6 +925,7 @@ export component AppWindow inherits Window {
                         primary: true;
                         lit: root.from-clipboard;
                         enabled: root.can-download;
+                        tip: root.can-download ? "" : "Copy a video link, or paste one above";
                         fill: true;
                         height: 42px;
                         clicked => { root.download-now(); }
@@ -879,6 +960,7 @@ export component AppWindow inherits Window {
                     horizontal-stretch: 1;
                 }
                 sweep := IconBtn {
+                        tip: "Clear the list";
                     icon: Icons.sweep;
                     flat: true;
                     size: 34px;
@@ -931,20 +1013,11 @@ export component AppWindow inherits Window {
             // Status bar: app status, or what the icon under the pointer does.
             Rectangle {
                 height: 30px;
-                property <string> hint: root.header-hint != "" ? root.header-hint
-                    : chip.hovered ? "Quality: " + root.qualities[root.quality-index] + ". Click to change"
-                    : audio-btn.hovered ? (root.audio-mode ? "Audio only is on. Click to go back to video" : "Audio only: download just the sound")
-                    : more-btn.hovered ? (root.show-all-qualities ? "Showing every resolution. Click for the short list" : "More options: show every resolution")
-                    : gear.hovered ? "Settings: " + root.qualities[root.quality-index] + " · " + root.browsers[root.browser-index]
-                    : change.hovered ? "Choose where downloads are saved"
-                    : open.hovered ? "Open the save folder"
-                    : sweep.hovered ? "Clear the list (keeps the files)"
-                    : "";
                 Text {
                     x: 2px;
                     width: parent.width - 4px;
-                    text: parent.hint != "" ? parent.hint : root.status;
-                    color: (parent.hint == "" && !root.status-ok) ? Theme.err : Theme.muted;
+                    text: root.status;
+                    color: root.status-ok ? Theme.muted : Theme.err;
                     font-size: 11px;
                     vertical-alignment: center;
                     overflow: elide;
@@ -1002,10 +1075,44 @@ export component AppWindow inherits Window {
         }
     }
 
-    // Modal dialog
+    // The label for whatever the pointer rests on. It waits a moment before
+    // appearing, then follows straight away from one icon to the next.
+    Rectangle {
+        property <bool> below: Tip.y + 6px + self.height <= root.height - 4px;
+        visible: Tip.text != "";
+        opacity: Tip.text != "" ? 1 : 0;
+        animate opacity { delay: 450ms; duration: 120ms; }
+        width: tip-label.preferred-width + 16px;
+        height: 24px;
+        x: max(6px, min(Tip.x - self.width / 2, root.width - self.width - 6px));
+        y: self.below ? Tip.y + 6px : Tip.top - self.height - 6px;
+        border-radius: 6px;
+        background: Theme.dark ? #e8eaf0 : #1b1f29;
+        tip-label := Text {
+            text: Tip.text;
+            color: Theme.dark ? #1b1f29 : white;
+            font-size: 11px;
+        }
+    }
+
+    // Modal dialog. Enter presses its main button, Esc cancels.
     if root.dialog-visible: Rectangle {
         background: #000000a0;
         TouchArea { }   // swallow clicks behind the dialog
+        keys := FocusScope {
+            init => { self.focus(); }
+            key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    root.dialog-result(0);
+                    return accept;
+                }
+                if (event.text == Key.Return) {
+                    root.dialog-result(root.dialog-primary != "" ? 1 : 0);
+                    return accept;
+                }
+                reject
+            }
+        }
         Rectangle {
             width: min(parent.width - 48px, 420px);
             height: dlg.preferred-height;

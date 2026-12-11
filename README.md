@@ -65,7 +65,8 @@ follows.
    - Paste or type a link into the link bar and press **Download** or Enter.
    - On Windows and macOS, open the video in your browser and press
      **Grab from browser**.
-2. **Find the file.** Each finished download has a play icon and a folder icon.
+2. **Find the file.** On a finished download, click its picture to play it, or
+   the folder icon to show it in its folder.
 
 The Download button is grey when there is nothing to download, and its words
 say what it is about to do: *Download*, *Download playlist*, *Download
@@ -91,7 +92,7 @@ playlist, inside your save folder.
 
 ### What the icons do
 
-Hover over any icon and the bar at the bottom of the window explains it.
+Rest the pointer on any icon and a small label says what it does.
 
 | Where | Icon | What it does |
 |---|---|---|
@@ -100,20 +101,23 @@ Hover over any icon and the bar at the bottom of the window explains it.
 | Beside the link bar | The current quality, e.g. `1080p` | Opens the quality list |
 | Beside the link bar | Music note | Audio only, on or off |
 | Beside the link bar | Sliders | Opens settings |
-| In settings, by the quality list | Three dots | Short quality list or every resolution |
-| On a finished download | Triangle | Plays the file |
+| On a finished download | Its picture | Plays the file |
 | On a finished download | Folder | Shows the file in its folder |
-| Top of the list | Lines with a cross | Clears the list (keeps the files) |
 | On a failed download | Round arrow | Tries it again. Clicking the red message shows the full error |
 | On a finished download | Cross | Removes it from the list. It asks first, with a tick box to also delete the file. That delete is permanent: the file does not go to the recycle bin |
 | On a running download | Square | Cancels it |
+| Top of the list | Lines with a cross | Clears the list after asking (keeps the files) |
+
+A finished download shows what was saved and how big it is, for example
+`1080p · 34 MB`. In a pop-up, Enter presses the main button and Esc cancels.
 
 ### Settings
 
-- **Quality.** A short list: *Premium* (marked "sign-in required"), *Best*, *Medium* (1080p) and *Low*
-  (480p). The three-dots icon beside it switches to the full list with every
-  resolution from 360p to 4K. A video that doesn't have the chosen resolution
-  gets the best it offers below that.
+- **Quality** is chosen from the label beside the link bar, not in settings. It
+  offers a short list: *Premium* (marked "sign-in required"), *Best*, *Medium*
+  (1080p) and *Low* (480p). **All resolutions…** at the bottom of the list
+  switches to every resolution from 360p to 4K. A video that doesn't have the
+  chosen resolution gets the best it offers below that.
 - **Premium** takes the highest resolution and, where YouTube has one, the
   sharper version it keeps for Premium members. It requires being signed in to
   a YouTube Premium account in your browser. If the app finds no such login it
@@ -143,6 +147,10 @@ Hover over any icon and the bar at the bottom of the window explains it.
   download would work; pressing it still tries. To do this, the app looks at
   your browser's address bar every couple of seconds while its window is open.
   The address is not saved or sent anywhere.
+- **A notice when a download ends**, if the window is hidden or minimized at
+  the time.
+- **The window comes back as you left it:** same size, same place, and in mini
+  mode if that was on.
 - **Hiding instead of closing.** On Windows, the minimize button hides the app
   to the system tray; click the tray icon to bring it back, and close still
   quits. On macOS, the red close button hides the app to an icon in the menu

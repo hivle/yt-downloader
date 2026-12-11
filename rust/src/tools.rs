@@ -81,11 +81,39 @@ pub(crate) fn agent(follow_redirects: bool) -> ureq::Agent {
         .build()
 }
 
+/// The file being fetched right now, as (what it is, bytes so far, total bytes
+/// if the server said). Lets the window show progress during setup.
+pub static DOWNLOAD_PROGRESS: std::sync::Mutex<Option<(&'static str, u64, Option<u64>)>> =
+    std::sync::Mutex::new(None);
+
 pub(crate) fn download(url: &str, dest: &Path) -> Res<()> {
-    let resp = agent(true).get(url).call()?;
-    let mut file = File::create(dest)?;
-    io::copy(&mut resp.into_reader(), &mut file)?;
-    Ok(())
+    let what = if url.to_lowercase().contains("ffmpeg") {
+        "ffmpeg"
+    } else if url.contains("YtDownloader") {
+        "the new version"
+    } else {
+        "yt-dlp"
+    };
+    let result = (|| -> Res<()> {
+        let resp = agent(true).get(url).call()?;
+        let total = resp.header("content-length").and_then(|v| v.parse::<u64>().ok());
+        let mut reader = resp.into_reader();
+        let mut file = File::create(dest)?;
+        let mut buffer = vec![0u8; 256 * 1024];
+        let mut done = 0u64;
+        loop {
+            let n = io::Read::read(&mut reader, &mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            io::Write::write_all(&mut file, &buffer[..n])?;
+            done += n as u64;
+            *DOWNLOAD_PROGRESS.lock().unwrap() = Some((what, done, total));
+        }
+        Ok(())
+    })();
+    *DOWNLOAD_PROGRESS.lock().unwrap() = None;
+    result
 }
 
 /// Latest yt-dlp version, read from GitHub's "latest release" redirect.

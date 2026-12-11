@@ -29,6 +29,7 @@ slint::include_modules!();
 const INFO_PREFIX: &str = "YTDL_INFO::";
 const FILE_PREFIX: &str = "YTDL_FILE::";
 const THUMB_PREFIX: &str = "YTDL_THUMB::";
+const HEIGHT_PREFIX: &str = "YTDL_HEIGHT::";
 
 /// (label, video height or "" for best, audio format or "", MP3 bitrate or "",
 /// whether this is the higher-bitrate 1080p that YouTube gives Premium members).
@@ -154,6 +155,13 @@ struct Settings {
     /// Whether "audio only" (the music note) is switched on.
     audio_mode: Option<bool>,
     on_top: Option<bool>,
+    /// The window as it was last time: size of the full window, where it stood,
+    /// and whether it was in mini mode.
+    win_w: Option<f32>,
+    win_h: Option<f32>,
+    win_x: Option<i32>,
+    win_y: Option<i32>,
+    mini: Option<bool>,
 }
 
 /// The quality to start with. Settings saved before the default moved from 480p
@@ -179,7 +187,14 @@ fn load_settings() -> Settings {
 }
 
 fn save_settings(ui: &AppWindow) {
+    // The window's place and size are written separately, when the app closes.
+    let old = load_settings();
     let s = Settings {
+        win_w: old.win_w,
+        win_h: old.win_h,
+        win_x: old.win_x,
+        win_y: old.win_y,
+        mini: old.mini,
         save_dir: Some(ui.get_save_dir().to_string()),
         quality: Some(ui.get_video_quality().max(0) as usize),
         audio_quality: Some(ui.get_audio_quality().max(0) as usize),
@@ -193,6 +208,90 @@ fn save_settings(ui: &AppWindow) {
     if let Ok(json) = serde_json::to_string_pretty(&s) {
         let _ = std::fs::write(settings_path(), json);
     }
+}
+
+/// Remembers the window for next time. `full_size` is the full window's size
+/// while it is shrunk to mini mode.
+fn save_window(ui: &AppWindow, full_size: Option<slint::LogicalSize>) {
+    let window = ui.window();
+    let mut s = load_settings();
+    let mini = ui.get_mini();
+    let size = if mini { full_size } else { Some(window.size().to_logical(window.scale_factor())) };
+    // A maximized window's size isn't one to come back to.
+    if let Some(size) = size.filter(|_| mini || !window.is_maximized()) {
+        s.win_w = Some(size.width);
+        s.win_h = Some(size.height);
+    }
+    let position = window.position();
+    s.win_x = Some(position.x);
+    s.win_y = Some(position.y);
+    s.mini = Some(mini);
+    if let Ok(json) = serde_json::to_string_pretty(&s) {
+        let _ = std::fs::write(settings_path(), json);
+    }
+}
+
+/// The end of a folder path, which is the part that tells folders apart.
+fn short_path(path: &str) -> String {
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    if path.chars().count() <= 36 || parts.len() <= 2 {
+        return path.to_string();
+    }
+    let sep = if path.contains('\\') { '\\' } else { '/' };
+    format!("…{sep}{}{sep}{}", parts[parts.len() - 2], parts[parts.len() - 1])
+}
+
+fn set_save_dir(ui: &AppWindow, dir: &str) {
+    ui.set_save_dir(dir.into());
+    ui.set_save_dir_short(short_path(dir).into());
+}
+
+/// A file size in words: "34 MB", "1.2 GB".
+fn size_text(bytes: u64) -> String {
+    let mb = bytes as f64 / 1_048_576.0;
+    if mb >= 1024.0 {
+        format!("{:.1} GB", mb / 1024.0)
+    } else if mb >= 10.0 {
+        format!("{mb:.0} MB")
+    } else {
+        format!("{mb:.1} MB")
+    }
+}
+
+/// What a finished row says: what was saved and how big it is.
+fn done_text(req: &Request, height: Option<&str>, files: &[PathBuf], note: Option<String>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    parts.extend(note);
+    if files.len() > 1 {
+        parts.push(format!("{} files", files.len()));
+    } else {
+        match (req.audio.as_str(), height) {
+            ("m4a", _) => parts.push("M4A".into()),
+            ("mp3", _) => parts.push(format!("MP3 {} kbps", req.audio_quality.trim_end_matches(['K', 'k']))),
+            ("best", _) => parts.push("Audio".into()),
+            (_, Some(h)) if !h.is_empty() => parts.push(format!("{h}p")),
+            _ => {}
+        }
+    }
+    let bytes: u64 = files.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum();
+    if bytes > 0 {
+        parts.push(size_text(bytes));
+    }
+    if parts.is_empty() { "Done".into() } else { parts.join(" · ") }
+}
+
+/// A system notice, used when a download ends while the window is out of sight.
+fn notify(title: &str, body: &str) {
+    let (title, body) = (title.to_string(), body.to_string());
+    std::thread::spawn(move || {
+        let mut notice = notify_rust::Notification::new();
+        notice.summary(&title).body(&body).appname("YT Downloader");
+        #[cfg(target_os = "linux")]
+        notice.icon(linux::APP_ID);
+        if let Err(e) = notice.show() {
+            log_line(&format!("Couldn't show a notification: {e}"));
+        }
+    });
 }
 
 fn default_save_dir() -> String {
@@ -243,6 +342,8 @@ struct Shared {
     thumbs: Mutex<HashMap<i32, PathBuf>>,
     /// Jobs whose picture is already being fetched.
     thumb_started: Mutex<HashSet<i32>>,
+    /// The resolution each download turned out to have, for its "done" line.
+    heights: Mutex<HashMap<i32, String>>,
     /// Failed downloads, kept so they can be retried.
     failed_requests: Mutex<HashMap<i32, Request>>,
     /// Links already taken in this session (see `request_key`), so the Download
@@ -695,6 +796,8 @@ fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
         "after_move:YTDL_FILE::%(filepath)s",
         "--print",
         "before_dl:YTDL_THUMB::%(thumbnail|)s",
+        "--print",
+        "before_dl:YTDL_HEIGHT::%(height|)s",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -759,6 +862,8 @@ enum Pending {
     PremiumUnavailable { id: i32, req: Request, block: PremiumBlock },
     /// Removing the app and everything it installed.
     Uninstall,
+    /// Emptying the list of finished downloads.
+    Clear,
     /// The full message of a failed download; answering yes retries it.
     Failed(i32),
     /// A download that failed because the site wants a login; answering yes retries it.
@@ -854,16 +959,31 @@ fn run_job(weak: Weak<AppWindow>, shared: Arc<Shared>, id: i32, req: Request) {
         again.premium_name = false;
         shared.failed_requests.lock().unwrap().insert(id, again);
     }
+    let height = shared.heights.lock().unwrap().remove(&id);
+    let files = shared.files.lock().unwrap().get(&id).cloned().unwrap_or_default();
+    let done = done_text(&req, height.as_deref(), &files, note);
+    let hidden = shared.window_hidden.load(Ordering::Relaxed);
+    let _ = weak.upgrade_in_event_loop({
+        let (ok, cancelled) = (matches!(outcome, Outcome::Done), matches!(outcome, Outcome::Cancelled));
+        move |ui| {
+            // Out of sight: tell the user through the system instead.
+            if cancelled || !(hidden || ui.window().is_minimized()) {
+                return;
+            }
+            let mut title = String::new();
+            with_jobs(&ui, |jobs| {
+                title = jobs.iter().find(|j| j.id == id).map(|j| j.title.to_string()).unwrap_or_default()
+            });
+            notify(if ok { "Download finished" } else { "Download failed" }, &title);
+        }
+    });
     update_job(&weak, id, move |job| {
         job.active = false;
         job.has_file = has_file;
         match outcome {
             Outcome::Done => {
                 job.progress = 1.0;
-                job.status = match note {
-                    Some(note) => format!("Done · {note}").into(),
-                    None => "Done".into(),
-                };
+                job.status = done.into();
             }
             Outcome::Cancelled => job.status = "Cancelled".into(),
             Outcome::Failed(msg) => {
@@ -1114,6 +1234,11 @@ fn download(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request
                 continue;
             }
 
+            if let Some(height) = line.strip_prefix(HEIGHT_PREFIX) {
+                shared.heights.lock().unwrap().insert(id, height.trim().to_string());
+                continue;
+            }
+
             if let Some(url) = line.strip_prefix(THUMB_PREFIX) {
                 fetch_thumbnail(weak, shared, id, url.trim());
                 continue;
@@ -1180,12 +1305,45 @@ fn start_setup(weak: Weak<AppWindow>, shared: Arc<Shared>) {
         };
 
         set_status("Setting up yt-dlp and ffmpeg…".into(), true);
+        // While a helper is being fetched, say which one and how far along it is.
+        let setting_up = Arc::new(AtomicBool::new(true));
+        let ticker = std::thread::spawn({
+            let setting_up = setting_up.clone();
+            let weak = weak.clone();
+            move || {
+                let mut downloading = false;
+                while setting_up.load(Ordering::Relaxed) {
+                    let progress = *tools::DOWNLOAD_PROGRESS.lock().unwrap();
+                    if progress.is_none() && downloading {
+                        // The file has arrived and is being put in place.
+                        let _ = weak.upgrade_in_event_loop(|ui| ui.set_status("Setting up: unpacking…".into()));
+                    }
+                    downloading = progress.is_some();
+                    if let Some((what, done, total)) = progress {
+                        let mb = |b: u64| b / 1_048_576;
+                        let text = match total {
+                            Some(total) if total > 0 => {
+                                format!("Setting up: downloading {what}, {} of {} MB", mb(done), mb(total))
+                            }
+                            _ => format!("Setting up: downloading {what}, {} MB so far", mb(done)),
+                        };
+                        let _ = weak.upgrade_in_event_loop(move |ui| {
+                            ui.set_status(text.into());
+                            ui.set_status_ok(true);
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+            }
+        });
         if let Err(e) = tools::ensure_ytdlp(&log) {
             log(format!("yt-dlp setup error: {e}"));
         }
         if let Err(e) = tools::ensure_ffmpeg(&log) {
             log(format!("ffmpeg setup error: {e}"));
         }
+        setting_up.store(false, Ordering::Relaxed);
+        let _ = ticker.join();
 
         if tools::ytdlp_path().is_none() {
             set_status("yt-dlp is missing — check your internet connection, then restart.".into(), false);
@@ -1295,6 +1453,7 @@ fn main() -> Result<(), slint::PlatformError> {
         premium_blocked: Mutex::new(HashMap::new()),
         notes: Mutex::new(HashMap::new()),
         needs_sign_in: Mutex::new(HashMap::new()),
+        heights: Mutex::new(HashMap::new()),
         failed_requests: Mutex::new(HashMap::new()),
         taken: Mutex::new(HashSet::new()),
         thumbs: Mutex::new(HashMap::new()),
@@ -1326,7 +1485,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_browsers(ModelRc::new(VecModel::from(browsers)));
     // Off unless the user turned it on: the app asks the first time a video needs a login.
     ui.set_browser_index(if settings.sign_in_auto.unwrap_or(false) { 0 } else { 1 });
-    ui.set_save_dir(settings.save_dir.unwrap_or_else(default_save_dir).into());
+    set_save_dir(&ui, &settings.save_dir.clone().unwrap_or_else(default_save_dir));
     ui.set_on_top(settings.on_top.unwrap_or(false));
     ui.set_jobs(ModelRc::new(VecModel::<Job>::default()));
     let last_id = load_history(&ui, &shared);
@@ -1334,9 +1493,10 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_grab_supported(browser::supported());
 
     // Mini mode: a small always-on-top strip. Remembers the full window's size.
+    let full_size: Rc<RefCell<Option<slint::LogicalSize>>> = Rc::new(RefCell::new(None));
     let set_mini = {
         let weak = ui.as_weak();
-        let full_size: Rc<RefCell<Option<slint::LogicalSize>>> = Rc::new(RefCell::new(None));
+        let full_size = full_size.clone();
         Rc::new(move |mini: bool| {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_mini() == mini {
@@ -1351,11 +1511,41 @@ fn main() -> Result<(), slint::PlatformError> {
                 window.set_size(slint::LogicalSize::new(360.0, height));
             } else {
                 ui.set_mini(false);
-                let size = full_size.borrow_mut().take().unwrap_or(slint::LogicalSize::new(440.0, 500.0));
+                let size = (*full_size.borrow()).unwrap_or(slint::LogicalSize::new(440.0, 500.0));
                 window.set_size(size);
             }
         })
     };
+    // Open the way it was left: same size, same place, mini mode if it was on.
+    if let (Some(w), Some(h)) = (settings.win_w, settings.win_h) {
+        ui.window().set_size(slint::LogicalSize::new(w.clamp(360.0, 3000.0), h.clamp(340.0, 2000.0)));
+    }
+    {
+        let weak = ui.as_weak();
+        let set_mini = set_mini.clone();
+        let place = settings.win_x.zip(settings.win_y);
+        let was_mini = settings.mini.unwrap_or(false);
+        slint::Timer::single_shot(Duration::from_millis(60), move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some((x, y)) = place {
+                // Only if that spot is still on a screen (a monitor may be gone).
+                let mut on_screen = false;
+                ui.window().with_winit_window(|w| {
+                    on_screen = w.available_monitors().any(|m| {
+                        let (p, s) = (m.position(), m.size());
+                        x + 60 >= p.x && x + 60 < p.x + s.width as i32 && y >= p.y && y + 30 < p.y + s.height as i32
+                    });
+                });
+                if on_screen {
+                    ui.window().set_position(slint::PhysicalPosition::new(x, y));
+                }
+            }
+            if was_mini {
+                set_mini(true);
+            }
+        });
+    }
+
     ui.on_toggle_mini({
         let weak = ui.as_weak();
         let set_mini = set_mini.clone();
@@ -1758,6 +1948,24 @@ fn main() -> Result<(), slint::PlatformError> {
                     start_job(req);
                 }
                 Some(Pending::Failed(id)) if choice == 1 => ui.invoke_job_retry(id),
+                Some(Pending::Clear) if choice == 1 => {
+                    let mut gone: Vec<i32> = Vec::new();
+                    with_jobs(&ui, |jobs| {
+                        for i in (0..jobs.row_count()).rev() {
+                            if let Some(job) = jobs.row_data(i).filter(|j| !j.active) {
+                                gone.push(job.id);
+                                jobs.remove(i);
+                            }
+                        }
+                    });
+                    for id in gone {
+                        shared.files.lock().unwrap().remove(&id);
+                        shared.failed_requests.lock().unwrap().remove(&id);
+                        drop_thumbnail(&shared, id);
+                    }
+                    save_history(&ui, &shared);
+                    refresh_summary(&ui);
+                }
                 Some(Pending::Uninstall) if choice == 1 => {
                     shared.cancelled.lock().unwrap().extend(shared.running.lock().unwrap().keys());
                     for pid in shared.running.lock().unwrap().values() {
@@ -1947,24 +2155,23 @@ fn main() -> Result<(), slint::PlatformError> {
 
     ui.on_clear_finished({
         let weak = ui.as_weak();
-        let shared = shared.clone();
+        let pending = pending.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return };
-            let mut gone: Vec<i32> = Vec::new();
-            with_jobs(&ui, |jobs| {
-                for i in (0..jobs.row_count()).rev() {
-                    if let Some(job) = jobs.row_data(i).filter(|j| !j.active) {
-                        gone.push(job.id);
-                        jobs.remove(i);
-                    }
-                }
-            });
-            for id in gone {
-                shared.files.lock().unwrap().remove(&id);
-                drop_thumbnail(&shared, id);
+            let mut finished = 0;
+            with_jobs(&ui, |jobs| finished = jobs.iter().filter(|j| !j.active).count());
+            if finished == 0 || ui.get_dialog_visible() {
+                return;
             }
-            save_history(&ui, &shared);
-            refresh_summary(&ui);
+            *pending.borrow_mut() = Some(Pending::Clear);
+            ui.set_dialog_title("Clear the list?".into());
+            ui.set_dialog_text(
+                "Finished and failed downloads are removed from the list. Your files are kept.".into(),
+            );
+            ui.set_dialog_primary("Clear".into());
+            ui.set_dialog_secondary("".into());
+            ui.set_dialog_check_label("".into());
+            ui.set_dialog_visible(true);
         }
     });
 
@@ -2027,7 +2234,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 dialog = dialog.set_directory(current);
             }
             if let Some(dir) = dialog.pick_folder() {
-                ui.set_save_dir(dir.to_string_lossy().into_owned().into());
+                set_save_dir(&ui, &dir.to_string_lossy());
                 save_settings(&ui);
             }
         }
@@ -2239,6 +2446,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     let result = ui.run();
+    save_window(&ui, *full_size.borrow());
 
     // Don't leave downloads running after the window closes.
     for pid in shared.running.lock().unwrap().values() {
