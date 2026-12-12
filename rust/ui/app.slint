@@ -382,7 +382,9 @@ component QualityChip inherits Rectangle {
     accessible-action-default => { menu.show(); }
 
     height: 34px;
-    width: label.preferred-width + 22px;
+    // One width for every choice ("Premium" and "MP3 320" are the longest), so
+    // the row doesn't shift when the quality changes.
+    width: 78px;
     border-radius: 9px;
     background: ta.has-hover ? Theme.soft-hover : Theme.soft;
     label := Text {
