@@ -152,6 +152,21 @@ jobs:
           Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force
           if ($got -notmatch "example\.com") { throw "Grab from browser did not return the page address" }
 
+      # Informational only: does a notice go out under the app's own name
+      # (not "Windows PowerShell")? Windows keeps a history per sender.
+      - name: Notification check (Windows)
+        if: matrix.name == 'windows'
+        continue-on-error: true
+        shell: powershell
+        run: |
+          rust\target\release\yt-downloader.exe --test-notify | Out-Host
+          Start-Sleep -Seconds 3
+          Get-ItemProperty "HKCU:\Software\Classes\AppUserModelId\YtDownloader.App" | Select-Object DisplayName, IconUri | Out-Host
+          [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
+          $n = [Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory("YtDownloader.App").Count
+          Write-Host "Notices recorded under the app's own name: $n"
+          if ($n -lt 1) { throw "No notice recorded under the app's own name" }
+
       # ---- Package ----
       - name: Package (Windows)
         if: always() && matrix.name == 'windows'

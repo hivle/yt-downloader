@@ -18,6 +18,7 @@ const DATA_ITEMS: &[&str] = &[
     "history.json",
     "last-update-check.txt",
     "log.txt",
+    "icon.png",
 ];
 
 fn remove(path: &Path) {
@@ -33,6 +34,8 @@ pub fn run() {
 
     #[cfg(target_os = "linux")]
     crate::linux::remove_launcher();
+    #[cfg(windows)]
+    crate::winnotify::unregister();
 
     let Ok(exe) = updates::exe_path() else { return };
 

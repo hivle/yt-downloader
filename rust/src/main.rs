@@ -8,6 +8,8 @@ mod tools;
 mod tray;
 mod uninstall;
 mod updates;
+#[cfg(windows)]
+mod winnotify;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -284,14 +286,23 @@ fn done_text(req: &Request, height: Option<&str>, files: &[PathBuf], note: Optio
 fn notify(title: &str, body: &str) {
     let (title, body) = (title.to_string(), body.to_string());
     std::thread::spawn(move || {
-        let mut notice = notify_rust::Notification::new();
-        notice.summary(&title).body(&body).appname("YT Downloader");
-        #[cfg(target_os = "linux")]
-        notice.icon(linux::APP_ID);
-        if let Err(e) = notice.show() {
+        if let Err(e) = show_notice(&title, &body) {
             log_line(&format!("Couldn't show a notification: {e}"));
         }
     });
+}
+
+fn show_notice(title: &str, body: &str) -> Result<(), String> {
+    let mut notice = notify_rust::Notification::new();
+    notice.summary(title).body(body).appname("YT Downloader");
+    #[cfg(target_os = "linux")]
+    notice.icon(linux::APP_ID);
+    // Under the app's own name where Windows knows it (see winnotify).
+    #[cfg(windows)]
+    if winnotify::ready() {
+        notice.app_id(winnotify::APP_ID);
+    }
+    notice.show().map(|_| ()).map_err(|e| e.to_string())
 }
 
 fn default_save_dir() -> String {
@@ -1365,20 +1376,29 @@ fn start_setup(weak: Weak<AppWindow>, shared: Arc<Shared>) {
         *lock.lock().unwrap() = true;
         cv.notify_all();
 
-        // Only a reminder: nothing is downloaded or installed here.
+        // Only a reminder: nothing is downloaded or installed here. Checked at
+        // start and every few hours after, so a long-running app hears too.
         updates::cleanup_after_update();
-        match updates::newer_build() {
-            Ok(Some(build)) => {
-                let _ = weak.upgrade_in_event_loop(move |ui| {
-                    ui.set_update_build(build as i32);
-                    ui.set_update_text(format!("A newer version of the app is available (version {build}).").into());
-                    ui.set_update_button(
-                        if updates::can_self_install() { "Update now" } else { "Open download page" }.into(),
-                    );
-                });
+        loop {
+            match updates::newer_build() {
+                Ok(Some(build)) => {
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        // Not again for a version already offered (and perhaps
+                        // put off with "Later"), nor while one is installing.
+                        if build as i32 <= ui.get_update_build() || ui.get_update_done() {
+                            return;
+                        }
+                        ui.set_update_build(build as i32);
+                        ui.set_update_text(format!("A newer version of the app is available (version {build}).").into());
+                        ui.set_update_button(
+                            if updates::can_self_install() { "Update now" } else { "Open download page" }.into(),
+                        );
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => log(format!("Couldn't check for a newer app version: {e}")),
             }
-            Ok(None) => {}
-            Err(e) => log(format!("Couldn't check for a newer app version: {e}")),
+            std::thread::sleep(Duration::from_secs(3 * 3600));
         }
     });
 }
@@ -1406,6 +1426,19 @@ fn round_window_corners(ui: &AppWindow) {
 
 fn main() -> Result<(), slint::PlatformError> {
     updates::remember_exe();
+
+    #[cfg(windows)]
+    winnotify::register();
+
+    // Diagnostic: show a test notice, then exit.
+    if std::env::args().nth(1).as_deref() == Some("--test-notify") {
+        match show_notice("YT Downloader", "Test notice") {
+            Ok(()) => println!("notice shown"),
+            Err(e) => println!("notice failed: {e}"),
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        return Ok(());
+    }
 
     // Diagnostic: print the address "Grab from browser" would use, then exit.
     if std::env::args().nth(1).as_deref() == Some("--print-browser-url") {
