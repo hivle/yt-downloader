@@ -498,9 +498,12 @@ export component AppWindow inherits Window {
         root.clipboard-checked(clip.text);
         clip.text = "";
     }
+    in property <bool> window-hidden;   // hidden in the tray or menu bar
     Timer {
         interval: 1.2s;
-        running: root.url == "";
+        // Not while nothing would show the answer: hidden in the tray, or in
+        // mini mode where only Grab from browser is offered.
+        running: root.url == "" && !root.window-hidden && !(root.mini && root.grab-supported);
         triggered => { root.check-clipboard(); }
     }
 
@@ -722,8 +725,10 @@ export component AppWindow inherits Window {
                 spacing: 8px;
                 Text {
                     horizontal-stretch: 1;
-                    text: root.mini-status;
-                    color: root.mini-failed ? Theme.err : Theme.muted;
+                    // In this small strip a label would cover the button, so
+                    // what the pointer rests on is explained here instead.
+                    text: Tip.text != "" ? Tip.text : root.mini-status;
+                    color: (Tip.text == "" && root.mini-failed) ? Theme.err : Theme.muted;
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -749,38 +754,35 @@ export component AppWindow inherits Window {
             padding-bottom: 0px;
             spacing: 12px;
 
+            // New-version reminder: the words on top, the buttons under them.
             if root.update-text != "": Rectangle {
                 border-radius: 12px;
                 background: Theme.accent-soft;
-                HorizontalLayout {
-                    padding: 10px;
+                VerticalLayout {
+                    padding: 12px;
                     padding-left: 14px;
-                    spacing: 8px;
+                    spacing: 10px;
                     Text {
                         text: root.update-text;
                         color: Theme.text;
                         font-size: 12px;
                         wrap: word-wrap;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
                     }
-                    if root.update-button != "": VerticalLayout {
-                        alignment: center;
+                    if root.update-button != "": HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        if !root.update-done: Btn {
+                            text: "Later";
+                            font-size: 12px;
+                            height: 28px;
+                            clicked => { root.update-dismissed(); }
+                        }
                         Btn {
                             text: root.update-button;
                             primary: true;
                             font-size: 12px;
                             height: 28px;
                             clicked => { root.update-clicked(); }
-                        }
-                    }
-                    if root.update-button != "" && !root.update-done: VerticalLayout {
-                        alignment: center;
-                        Btn {
-                            text: "Later";
-                            font-size: 12px;
-                            height: 28px;
-                            clicked => { root.update-dismissed(); }
                         }
                     }
                 }
@@ -1055,7 +1057,7 @@ export component AppWindow inherits Window {
     // appearing, then follows straight away from one icon to the next.
     Rectangle {
         property <bool> below: Tip.y + 6px + self.height <= root.height - 4px;
-        visible: Tip.text != "";
+        visible: Tip.text != "" && !root.mini;
         opacity: Tip.text != "" ? 1 : 0;
         animate opacity { delay: 450ms; duration: 120ms; }
         width: tip-label.preferred-width + 16px;

@@ -140,22 +140,25 @@ A finished download shows what was saved and how big it is, for example
   or `Title [id] 320k.mp3`. Downloading the same video again at a different
   quality makes a second file. Downloading it again at the same quality is
   skipped, because that file already exists.
-- **Grab from browser glows** on Windows when the browser behind the app is
-  on a video page of a well-known site (YouTube, Vimeo, Twitch, TikTok, X,
-  Bilibili and others) or on a direct link to a media file. It judges this from
-  the address alone, so on other sites the button stays dark even where a
-  download would work; pressing it still tries. To do this, the app looks at
-  your browser's address bar every couple of seconds while its window is open.
-  The address is not saved or sent anywhere.
-- **A notice when a download ends**, if the window is hidden or minimized at
-  the time.
+- **Grab from browser glows** on Windows when the browser is the window right
+  behind the app and is on a page with a video. With another program in front
+  of the browser it stays dark. YouTube video pages light it at once. On other
+  known video sites (Vimeo, Twitch, TikTok, X, Reddit and so on) the app first
+  asks yt-dlp, without downloading, whether that page really has a video; this
+  happens once per page and only for those sites, never for ordinary browsing.
+  To do all this the app looks at your browser's address bar every couple of
+  seconds while its window is open and not minimized. The address is not saved.
+  The button stays dark on sites it doesn't know, even where a download would
+  work; pressing it still tries.
+- **A notice when downloads end**, if the window is hidden or minimized at the
+  time: one notice once everything has finished, not one per download.
 - **The window comes back as you left it:** same size, same place, and in mini
   mode if that was on.
 - **Hiding instead of closing.** On Windows, the minimize button hides the app
   to the system tray; click the tray icon to bring it back, and close still
   quits. On macOS, the red close button hides the app to an icon in the menu
-  bar; click that icon for Show and Quit. The first time, a system notice says
-  where the window went. Downloads keep running.
+  bar; click that icon for Show and Quit. The very first time, a system notice
+  says where the window went. Downloads keep running.
 - **Dragging a link onto the window does not work.** Copy the link and press
   Download, or use Grab from browser.
 - **Grab from browser is not available on Linux.**

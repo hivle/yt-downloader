@@ -164,6 +164,8 @@ struct Settings {
     win_x: Option<i32>,
     win_y: Option<i32>,
     mini: Option<bool>,
+    /// The "still running in the tray" notice has been shown once.
+    tray_told: Option<bool>,
 }
 
 /// The quality to start with. Settings saved before the default moved from 480p
@@ -197,6 +199,7 @@ fn save_settings(ui: &AppWindow) {
         win_x: old.win_x,
         win_y: old.win_y,
         mini: old.mini,
+        tray_told: old.tray_told,
         save_dir: Some(ui.get_save_dir().to_string()),
         quality: Some(ui.get_video_quality().max(0) as usize),
         audio_quality: Some(ui.get_audio_quality().max(0) as usize),
@@ -314,7 +317,7 @@ fn default_save_dir() -> String {
         .into_owned()
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Request {
     url: String,
     out_dir: String,
@@ -328,6 +331,7 @@ struct Request {
     premium_name: bool,
     playlist: bool,
     /// Browser whose saved login this attempt uses, if any.
+    #[serde(skip)]
     browser: Option<String>,
     /// If the site demands a login, retry with the browser logins on this computer.
     auto_sign_in: bool,
@@ -355,6 +359,15 @@ struct Shared {
     thumb_started: Mutex<HashSet<i32>>,
     /// The resolution each download turned out to have, for its "done" line.
     heights: Mutex<HashMap<i32, String>>,
+    /// Downloads that ended while the window was out of sight, waiting to be
+    /// reported in one notice: how many finished, how many failed, and a title.
+    unseen: Mutex<(usize, usize, String)>,
+    /// The video page the browser is on, while Grab from browser is lit for it.
+    browser_url: Mutex<Option<String>>,
+    /// The new links on the clipboard that the Download button is offering.
+    clip_urls: Mutex<Vec<String>>,
+    /// Kept up to date by the browser check, which pauses while this is set.
+    minimized: AtomicBool,
     /// Failed downloads, kept so they can be retried.
     failed_requests: Mutex<HashMap<i32, Request>>,
     /// Links already taken in this session (see `request_key`), so the Download
@@ -454,17 +467,24 @@ fn fetch_thumbnail(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, url: &
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let path = dir.join(format!("{stamp}-{id}.img"));
+        let path = dir.join(format!("{stamp}-{id}.jpg"));
         let fetched = (|| -> Result<(), Box<dyn std::error::Error>> {
             use std::io::Read;
             let resp = tools::agent(true).get(&url).call()?;
             let mut bytes = Vec::new();
             resp.into_reader().take(4_000_000).read_to_end(&mut bytes)?;
-            std::fs::write(&path, bytes)?;
+            // Keep only what the row shows (72 x 44, doubled for sharp screens):
+            // a few kilobytes on disk and in memory instead of the full picture.
+            let small = image::load_from_memory(&bytes)?
+                .resize_to_fill(144, 88, image::imageops::FilterType::Triangle)
+                .to_rgb8();
+            let file = std::io::BufWriter::new(std::fs::File::create(&path)?);
+            image::codecs::jpeg::JpegEncoder::new_with_quality(file, 82).encode_image(&small)?;
             Ok(())
         })();
         if let Err(e) = fetched {
             log_line(&format!("Couldn't fetch the picture for a download: {e}"));
+            let _ = std::fs::remove_file(&path);
             return;
         }
         let _ = weak.upgrade_in_event_loop(move |ui| match slint::Image::load_from_path(&path) {
@@ -498,6 +518,9 @@ struct HistoryEntry {
     /// The full error text of a failed download.
     #[serde(default)]
     detail: String,
+    /// What a failed download was asked to do, so it can be tried again later.
+    #[serde(default)]
+    retry: Option<Request>,
 }
 
 const HISTORY_LIMIT: usize = 200;
@@ -510,6 +533,7 @@ fn history_path() -> PathBuf {
 fn save_history(ui: &AppWindow, shared: &Shared) {
     let files = shared.files.lock().unwrap();
     let thumbs = shared.thumbs.lock().unwrap();
+    let failed = shared.failed_requests.lock().unwrap();
     let mut entries: Vec<HistoryEntry> = Vec::new();
     with_jobs(ui, |jobs| {
         entries = jobs
@@ -523,6 +547,7 @@ fn save_history(ui: &AppWindow, shared: &Shared) {
                 files: files.get(&j.id).cloned().unwrap_or_default(),
                 thumb: thumbs.get(&j.id).cloned(),
                 detail: j.detail.to_string(),
+                retry: failed.get(&j.id).cloned(),
             })
             .collect();
     });
@@ -558,11 +583,13 @@ fn load_history(ui: &AppWindow, shared: &Shared) -> i32 {
                 has_file: !entry.files.is_empty(),
                 has_thumb: image.is_some(),
                 thumb: image.unwrap_or_default(),
-                // The request itself isn't remembered between sessions.
-                can_retry: false,
+                can_retry: entry.failed && entry.retry.is_some(),
                 detail: entry.detail.into(),
             });
             shared.files.lock().unwrap().insert(id, entry.files);
+            if let Some(req) = entry.retry.filter(|_| entry.failed) {
+                shared.failed_requests.lock().unwrap().insert(id, req);
+            }
         }
     });
     // Pictures that no remembered download uses any more.
@@ -574,6 +601,54 @@ fn load_history(ui: &AppWindow, shared: &Shared) -> i32 {
         }
     }
     id
+}
+
+/// Asks yt-dlp, without downloading anything, whether it finds a video on the
+/// page. Only used for pages on known video sites where the address alone
+/// doesn't settle it (a post that may or may not hold a video, say).
+fn page_has_video(url: &str) -> bool {
+    let Some(ytdlp) = tools::ytdlp_path() else { return false };
+    let mut cmd = Command::new(ytdlp);
+    cmd.args(["--no-warnings", "--simulate", "--flat-playlist", "--playlist-items", "1", "--print", "id", url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // no console window
+    }
+    let Ok(mut child) = cmd.spawn() else { return false };
+    // Give it a quarter of a minute; a page that takes longer stays unlit.
+    for _ in 0..75 {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut out = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
+                }
+                return status.success() && !out.trim().is_empty();
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
+
+/// Lights Grab from browser when the browser is on a video page, unless that
+/// same link has been copied: then the Download button is already offering it,
+/// and two glowing buttons for one video only raise the question of which.
+fn refresh_grab_light(ui: &AppWindow, shared: &Shared) {
+    let same = |a: &str, b: &str| a.trim_end_matches('/') == b.trim_end_matches('/');
+    let page = shared.browser_url.lock().unwrap().clone();
+    let copied = shared.clip_urls.lock().unwrap();
+    let ready = page.map(|p| !copied.iter().any(|c| same(c, &p))).unwrap_or(false);
+    if ui.get_grab_ready() != ready {
+        ui.set_grab_ready(ready);
+    }
 }
 
 /// Forgets a row's picture, in memory and on disk.
@@ -973,21 +1048,7 @@ fn run_job(weak: Weak<AppWindow>, shared: Arc<Shared>, id: i32, req: Request) {
     let height = shared.heights.lock().unwrap().remove(&id);
     let files = shared.files.lock().unwrap().get(&id).cloned().unwrap_or_default();
     let done = done_text(&req, height.as_deref(), &files, note);
-    let hidden = shared.window_hidden.load(Ordering::Relaxed);
-    let _ = weak.upgrade_in_event_loop({
-        let (ok, cancelled) = (matches!(outcome, Outcome::Done), matches!(outcome, Outcome::Cancelled));
-        move |ui| {
-            // Out of sight: tell the user through the system instead.
-            if cancelled || !(hidden || ui.window().is_minimized()) {
-                return;
-            }
-            let mut title = String::new();
-            with_jobs(&ui, |jobs| {
-                title = jobs.iter().find(|j| j.id == id).map(|j| j.title.to_string()).unwrap_or_default()
-            });
-            notify(if ok { "Download finished" } else { "Download failed" }, &title);
-        }
-    });
+    let (ok, cancelled) = (matches!(outcome, Outcome::Done), matches!(outcome, Outcome::Cancelled));
     update_job(&weak, id, move |job| {
         job.active = false;
         job.has_file = has_file;
@@ -1007,7 +1068,35 @@ fn run_job(weak: Weak<AppWindow>, shared: Arc<Shared>, id: i32, req: Request) {
     });
     {
         let shared = shared.clone();
-        let _ = weak.upgrade_in_event_loop(move |ui| save_history(&ui, &shared));
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            save_history(&ui, &shared);
+            // Out of sight: tell the user through the system instead, with one
+            // notice once everything has stopped rather than one per download.
+            let hidden = shared.window_hidden.load(Ordering::Relaxed) || ui.window().is_minimized();
+            let (mut title, mut active) = (String::new(), 0);
+            with_jobs(&ui, |jobs| {
+                title = jobs.iter().find(|j| j.id == id).map(|j| j.title.to_string()).unwrap_or_default();
+                active = jobs.iter().filter(|j| j.active).count();
+            });
+            let mut unseen = shared.unseen.lock().unwrap();
+            if hidden && !cancelled {
+                if ok { unseen.0 += 1 } else { unseen.1 += 1 }
+                unseen.2 = title;
+            }
+            if active == 0 {
+                let (done, failed, title) = std::mem::take(&mut *unseen);
+                if hidden {
+                    match (done, failed) {
+                        (0, 0) => {}
+                        (1, 0) => notify("Download finished", &title),
+                        (0, 1) => notify("Download failed", &title),
+                        (n, 0) => notify("Downloads finished", &format!("{n} downloads are done.")),
+                        (0, n) => notify("Downloads failed", &format!("{n} downloads failed.")),
+                        (d, f) => notify("Downloads finished", &format!("{d} done, {f} failed.")),
+                    }
+                }
+            }
+        });
     }
     if ask_sign_in {
         let _ = weak.upgrade_in_event_loop(move |ui| ui.invoke_sign_in_needed(id));
@@ -1427,11 +1516,10 @@ fn round_window_corners(ui: &AppWindow) {
 fn main() -> Result<(), slint::PlatformError> {
     updates::remember_exe();
 
-    #[cfg(windows)]
-    winnotify::register();
-
     // Diagnostic: show a test notice, then exit.
     if std::env::args().nth(1).as_deref() == Some("--test-notify") {
+        #[cfg(windows)]
+        winnotify::register();
         match show_notice("YT Downloader", "Test notice") {
             Ok(()) => println!("notice shown"),
             Err(e) => println!("notice failed: {e}"),
@@ -1439,6 +1527,10 @@ fn main() -> Result<(), slint::PlatformError> {
         std::thread::sleep(Duration::from_secs(2));
         return Ok(());
     }
+
+    // Off the start-up path: the window shouldn't wait for it.
+    #[cfg(windows)]
+    std::thread::spawn(winnotify::register);
 
     // Diagnostic: print the address "Grab from browser" would use, then exit.
     if std::env::args().nth(1).as_deref() == Some("--print-browser-url") {
@@ -1486,6 +1578,10 @@ fn main() -> Result<(), slint::PlatformError> {
         premium_blocked: Mutex::new(HashMap::new()),
         notes: Mutex::new(HashMap::new()),
         needs_sign_in: Mutex::new(HashMap::new()),
+        unseen: Mutex::new((0, 0, String::new())),
+        browser_url: Mutex::new(None),
+        clip_urls: Mutex::new(Vec::new()),
+        minimized: AtomicBool::new(false),
         heights: Mutex::new(HashMap::new()),
         failed_requests: Mutex::new(HashMap::new()),
         taken: Mutex::new(HashSet::new()),
@@ -1815,6 +1911,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     extract_urls(&text).into_iter().filter(|u| !taken.contains(&request_key(u, &probe))).collect();
                 drop(taken);
                 let label = clipboard_label(&fresh, ui.get_grab_supported());
+                *shared.clip_urls.lock().unwrap() = fresh;
+                refresh_grab_light(&ui, &shared);
                 if ui.get_clipboard_label() != label.as_str() {
                     ui.set_clipboard_label(label.into());
                 }
@@ -2218,23 +2316,53 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
-    // Light up the Grab button while the browser is on a page that can be grabbed.
-    // The address is only compared, never stored.
+    // Light up the Grab button while the browser, as the window right behind
+    // this one, is on a page with a video. The address is held only while it is
+    // lit, and is not saved or sent anywhere.
     if browser::supported() {
         let weak = ui.as_weak();
         let shared = shared.clone();
         std::thread::spawn(move || {
-            let mut last = false;
+            let mut last: Option<String> = None;
+            // Pages already checked for a video, so each is asked about once.
+            let mut checked: HashMap<String, bool> = HashMap::new();
             loop {
                 std::thread::sleep(Duration::from_millis(2500));
-                let watching = shared.watch_browser.load(Ordering::Relaxed)
-                    && !shared.window_hidden.load(Ordering::Relaxed);
-                let ready = watching && browser::grab_url().map(|u| browser::is_grab_target(&u)).unwrap_or(false);
-                if ready != last {
-                    last = ready;
-                    if weak.upgrade_in_event_loop(move |ui| ui.set_grab_ready(ready)).is_err() {
+                // Find out whether the window is minimized; nothing to light then.
+                {
+                    let shared = shared.clone();
+                    if weak
+                        .upgrade_in_event_loop(move |ui| {
+                            shared.minimized.store(ui.window().is_minimized(), Ordering::Relaxed)
+                        })
+                        .is_err()
+                    {
                         break; // the window is gone
                     }
+                }
+                let watching = shared.watch_browser.load(Ordering::Relaxed)
+                    && !shared.window_hidden.load(Ordering::Relaxed)
+                    && !shared.minimized.load(Ordering::Relaxed);
+                let page = if watching { browser::front_url().filter(|u| browser::is_grab_target(u)) } else { None };
+                let page = page.filter(|url| {
+                    if browser::surely_video(url) {
+                        return true;
+                    }
+                    if tools::ytdlp_path().is_none() {
+                        return false; // still setting up: ask again next time round
+                    }
+                    if checked.len() > 300 {
+                        checked.clear();
+                    }
+                    *checked.entry(url.clone()).or_insert_with(|| page_has_video(url))
+                });
+                if page != last {
+                    last = page.clone();
+                    let shared = shared.clone();
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        *shared.browser_url.lock().unwrap() = page;
+                        refresh_grab_light(&ui, &shared);
+                    });
                 }
             }
         });
@@ -2355,14 +2483,19 @@ fn main() -> Result<(), slint::PlatformError> {
     let hide_to_tray = {
         let weak = ui.as_weak();
         let shared = shared.clone();
-        // The notice that says where the window went is shown the first time
-        // only; after that the user knows.
-        let told = Rc::new(std::cell::Cell::new(false));
+        // The notice that says where the window went is shown once, ever.
+        let told = Rc::new(std::cell::Cell::new(load_settings().tray_told.unwrap_or(false)));
         Rc::new(move || {
             let Some(ui) = weak.upgrade() else { return };
             shared.window_hidden.store(true, Ordering::Relaxed);
             ui.window().with_winit_window(|w| w.set_visible(false));
+            ui.set_window_hidden(true);
             if !told.replace(true) {
+                let mut s = load_settings();
+                s.tray_told = Some(true);
+                if let Ok(json) = serde_json::to_string_pretty(&s) {
+                    let _ = std::fs::write(settings_path(), json);
+                }
                 // A system notice, like the old Windows tray bubble, once the
                 // window is already out of the way.
                 if cfg!(target_os = "macos") {
@@ -2434,6 +2567,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     Some(tray::Action::Show) => {
                         shared.window_hidden.store(false, Ordering::Relaxed);
                         if let Some(ui) = weak.upgrade() {
+                            ui.set_window_hidden(false);
                             ui.window().with_winit_window(|w| {
                                 w.set_visible(true);
                                 w.set_minimized(false);
