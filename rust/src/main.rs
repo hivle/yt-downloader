@@ -2312,29 +2312,22 @@ fn main() -> Result<(), slint::PlatformError> {
     let hide_to_tray = {
         let weak = ui.as_weak();
         let shared = shared.clone();
+        // The notice that says where the window went is shown the first time
+        // only; after that the user knows.
+        let told = Rc::new(std::cell::Cell::new(false));
         Rc::new(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if !ui.get_toast().is_empty() {
-                return; // already on its way
-            }
-            // Say where the window is going, then hide it a moment later.
-            ui.set_toast(
+            shared.window_hidden.store(true, Ordering::Relaxed);
+            ui.window().with_winit_window(|w| w.set_visible(false));
+            if !told.replace(true) {
+                // A system notice, like the old Windows tray bubble, once the
+                // window is already out of the way.
                 if cfg!(target_os = "macos") {
-                    "Still running in the menu bar.\nClick its icon there to open it again."
+                    notify("YT Downloader is still running", "Click its icon in the menu bar to open it again.");
                 } else {
-                    "Still running in the system tray.\nClick the tray icon to open it again."
+                    notify("YT Downloader is still running", "Click its icon in the system tray to open it again.");
                 }
-                .into(),
-            );
-            let weak = weak.clone();
-            let shared = shared.clone();
-            slint::Timer::single_shot(Duration::from_millis(1400), move || {
-                if let Some(ui) = weak.upgrade() {
-                    shared.window_hidden.store(true, Ordering::Relaxed);
-                    ui.window().with_winit_window(|w| w.set_visible(false));
-                    ui.set_toast("".into());
-                }
-            });
+            }
         })
     };
 

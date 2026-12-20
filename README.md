@@ -154,8 +154,8 @@ A finished download shows what was saved and how big it is, for example
 - **Hiding instead of closing.** On Windows, the minimize button hides the app
   to the system tray; click the tray icon to bring it back, and close still
   quits. On macOS, the red close button hides the app to an icon in the menu
-  bar; click that icon for Show and Quit. Either way a short message says where
-  the window went, and downloads keep running.
+  bar; click that icon for Show and Quit. The first time, a system notice says
+  where the window went. Downloads keep running.
 - **Dragging a link onto the window does not work.** Copy the link and press
   Download, or use Grab from browser.
 - **Grab from browser is not available on Linux.**
