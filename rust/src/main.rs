@@ -1630,7 +1630,17 @@ fn main() -> Result<(), slint::PlatformError> {
                         ui.set_update_done(true);
                     }
                     Err(e) => {
-                        ui.set_update_text(format!("The update didn't install: {e}").into());
+                        // The technical reason goes to the log; the banner says
+                        // what to do about it.
+                        log_line(&format!("The update didn't install: {e}"));
+                        let text = if e.contains("404") {
+                            format!("Version {build} can't be installed from here. Get it from the download page instead.")
+                        } else if e.contains("ermission") || e.contains("denied") || e.contains("in use") {
+                            "The update couldn't replace the app's file. Get it from the download page instead.".to_string()
+                        } else {
+                            "The update couldn't be downloaded. Check your internet connection, or get it from the download page.".to_string()
+                        };
+                        ui.set_update_text(text.into());
                         ui.set_update_button("Open download page".into());
                         ui.set_update_build(0);
                     }
