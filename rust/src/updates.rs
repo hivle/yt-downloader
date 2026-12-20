@@ -45,8 +45,8 @@ pub fn newer_build() -> Res<Option<u64>> {
 
 fn asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => Some("YtDownloader-rust-windows.exe"),
-        ("linux", "x86_64") => Some("YtDownloader-rust-linux-x64.tar.gz"),
+        ("windows", "x86_64") => Some("YtDownloader.exe"),
+        ("linux", "x86_64") => Some("YtDownloader-Linux.tar.gz"),
         _ => None,
     }
 }

@@ -16,7 +16,7 @@ connection.
 
 ### Windows (10 or 11, 64-bit)
 
-1. Download **[YtDownloader-rust-windows.exe](https://github.com/hivle/yt-downloader/releases/latest/download/YtDownloader-rust-windows.exe)**.
+1. Download **[YtDownloader.exe](https://github.com/hivle/yt-downloader/releases/latest/download/YtDownloader.exe)**.
 2. Put it wherever you like (for example your Desktop) and double-click it.
 3. Windows may show a blue **"Windows protected your PC"** box, because the app
    is not code-signed. Click **More info**, then **Run anyway**.
@@ -25,7 +25,7 @@ To keep it handy, right-click the exe and choose **Pin to taskbar**.
 
 ### macOS (Apple-chip Macs: M1 and newer)
 
-1. Download **[YtDownloader-rust-macos-arm64.zip](https://github.com/hivle/yt-downloader/releases/latest/download/YtDownloader-rust-macos-arm64.zip)**.
+1. Download **[YtDownloader-macOS.zip](https://github.com/hivle/yt-downloader/releases/latest/download/YtDownloader-macOS.zip)**.
 2. Double-click the zip to unpack it, then drag **YT Downloader** into your
    **Applications** folder.
 3. Open it. macOS will refuse the first time, because the app is not signed with
@@ -40,11 +40,11 @@ Intel Macs don't have a ready-made download yet. See *Build it yourself* below.
 
 ### Linux (64-bit, x86)
 
-1. Download **[YtDownloader-rust-linux-x64.tar.gz](https://github.com/hivle/yt-downloader/releases/latest/download/YtDownloader-rust-linux-x64.tar.gz)**.
+1. Download **[YtDownloader-Linux.tar.gz](https://github.com/hivle/yt-downloader/releases/latest/download/YtDownloader-Linux.tar.gz)**.
 2. Unpack and run it:
 
    ```sh
-   tar -xzf YtDownloader-rust-linux-x64.tar.gz
+   tar -xzf YtDownloader-Linux.tar.gz
    ./yt-downloader
    ```
 

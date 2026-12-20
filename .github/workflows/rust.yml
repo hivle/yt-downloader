@@ -171,11 +171,11 @@ jobs:
       - name: Package (Windows)
         if: always() && matrix.name == 'windows'
         shell: bash
-        run: cp rust/target/release/yt-downloader.exe out/YtDownloader-rust-windows.exe
+        run: cp rust/target/release/yt-downloader.exe out/YtDownloader.exe
 
       - name: Package (Linux)
         if: always() && matrix.name == 'linux'
-        run: tar -C rust/target/release -czf out/YtDownloader-rust-linux-x64.tar.gz yt-downloader
+        run: tar -C rust/target/release -czf out/YtDownloader-Linux.tar.gz yt-downloader
 
       - name: Package (macOS)
         if: always() && matrix.name == 'macos'
@@ -206,7 +206,7 @@ jobs:
           </dict></plist>
           PLIST
           codesign --force --deep -s - "$APP"
-          ditto -c -k --keepParent "$APP" out/YtDownloader-rust-macos-arm64.zip
+          ditto -c -k --keepParent "$APP" out/YtDownloader-macOS.zip
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -233,7 +233,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
-          files=(collected/YtDownloader-rust-*)
+          files=(collected/YtDownloader.exe collected/YtDownloader-macOS.zip collected/YtDownloader-Linux.tar.gz)
+          files=($(ls "${files[@]}" 2>/dev/null))
           if [ ${#files[@]} -lt 3 ]; then echo "Not every system built; not publishing."; exit 0; fi
           # The tag keeps its original "rust-preview-" prefix because installed
           # copies of the app build their update download link from it.
