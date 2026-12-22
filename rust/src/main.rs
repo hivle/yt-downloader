@@ -1711,14 +1711,14 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             let build = ui.get_update_build();
             if build <= 0 || !updates::can_self_install() {
-                let _ = open::that(updates::RELEASES_PAGE);
+                let _ = open::that(updates::DOWNLOAD_PAGE);
                 return;
             }
             ui.set_update_text(format!("Downloading version {build}…").into());
             ui.set_update_button("".into());
             let weak = weak.clone();
             std::thread::spawn(move || {
-                let result = updates::install(build as u64).map_err(|e| e.to_string());
+                let result = updates::install().map_err(|e| e.to_string());
                 let _ = weak.upgrade_in_event_loop(move |ui| match result {
                     Ok(()) => {
                         ui.set_update_text(format!("Version {build} is installed. Restart the app to start using it.").into());
@@ -1729,8 +1729,8 @@ fn main() -> Result<(), slint::PlatformError> {
                         // The technical reason goes to the log; the banner says
                         // what to do about it.
                         log_line(&format!("The update didn't install: {e}"));
-                        let text = if e.contains("404") {
-                            format!("Version {build} can't be installed from here. Get it from the download page instead.")
+                        let text = if e.contains("status code") {
+                            format!("Version {build} couldn't be downloaded just now. Try again later, or get it from the download page.")
                         } else if e.contains("ermission") || e.contains("denied") || e.contains("in use") {
                             "The update couldn't replace the app's file. Get it from the download page instead.".to_string()
                         } else {

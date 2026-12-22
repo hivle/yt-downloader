@@ -195,7 +195,7 @@ jobs:
           <plist version="1.0"><dict>
             <key>CFBundleName</key><string>YT Downloader</string>
             <key>CFBundleDisplayName</key><string>YT Downloader</string>
-            <key>CFBundleIdentifier</key><string>io.github.hivle.ytdownloader</string>
+            <key>CFBundleIdentifier</key><string>app.henrywu.ytdownloader</string>
             <key>CFBundleExecutable</key><string>yt-downloader</string>
             <key>CFBundleIconFile</key><string>AppIcon</string>
             <key>CFBundlePackageType</key><string>APPL</string>

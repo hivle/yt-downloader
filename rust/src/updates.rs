@@ -9,11 +9,15 @@ use crate::tools;
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-pub const RELEASES_PAGE: &str = "https://github.com/hivle/yt-downloader/releases";
+/// The app's public page, where every system's download is.
+pub const DOWNLOAD_PAGE: &str = "https://henrywu.app/yt-downloader/";
 
-/// A one-line text file in the repository holding the newest published build number.
-const LATEST_URL: &str =
-    "https://raw.githubusercontent.com/hivle/yt-downloader/HEAD/docs/rust/latest.txt";
+/// Answers with the newest published build number and nothing else.
+const LATEST_URL: &str = "https://henrywu.app/download/yt-downloader-version.txt";
+
+/// Where the newest version's files are. Always the newest: the site takes
+/// them from the same release as the number above.
+const FILES_URL: &str = "https://henrywu.app/download";
 
 /// Where the program file lives, captured at startup. After an update the running
 /// program has been renamed aside, and asking the system then gives the old name.
@@ -45,8 +49,8 @@ pub fn newer_build() -> Res<Option<u64>> {
 
 fn asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => Some("YtDownloader.exe"),
-        ("linux", "x86_64") => Some("YtDownloader-Linux.tar.gz"),
+        ("windows", "x86_64") => Some("YtDownloader-windows.exe"),
+        ("linux", "x86_64") => Some("YtDownloader-linux-x64.tar.gz"),
         _ => None,
     }
 }
@@ -63,12 +67,12 @@ fn sibling(exe: &PathBuf, suffix: &str) -> PathBuf {
     exe.with_file_name(name)
 }
 
-/// Downloads the given build and swaps it in for the running program file.
+/// Downloads the newest version and swaps it in for the running program file.
 /// The new version starts being used the next time the app is launched.
-pub fn install(build: u64) -> Res<()> {
+pub fn install() -> Res<()> {
     let asset = asset_name().ok_or("this system can't update itself")?;
     let exe = exe_path()?;
-    let url = format!("{RELEASES_PAGE}/download/rust-preview-{build}/{asset}");
+    let url = format!("{FILES_URL}/{asset}");
     let download = sibling(&exe, ".download");
     let new = sibling(&exe, ".new");
     let old = sibling(&exe, ".old");
