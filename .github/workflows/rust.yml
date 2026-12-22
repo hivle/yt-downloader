@@ -2,7 +2,8 @@ name: Build and release
 
 # Builds the app for Windows, macOS and Linux, runs a small test download on
 # each, saves a screenshot per system to docs/rust/, and publishes the builds
-# as the latest release.
+# as the latest release. With [no release] in the commit message it does all
+# of that except publish.
 on:
   push:
     branches:
