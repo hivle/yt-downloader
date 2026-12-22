@@ -129,3 +129,15 @@ pub fn relaunch() -> Res<()> {
     std::process::Command::new(exe_path()?).spawn()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{DOWNLOAD_PAGE, FILES_URL, LATEST_URL};
+
+    #[test]
+    fn everything_comes_from_the_apps_own_site() {
+        for address in [DOWNLOAD_PAGE, FILES_URL, LATEST_URL] {
+            assert!(address.starts_with("https://henrywu.app/"), "{address}");
+        }
+    }
+}
