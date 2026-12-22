@@ -20,11 +20,43 @@ fn with_scheme(raw: String) -> String {
     }
 }
 
-/// The address shown in the browser, but only if the browser is the window
-/// right behind this app: used to light the Grab button. With another program
-/// in front of the browser, this gives nothing.
+/// Which browser windows can be seen on screen, and the tab each is on;
+/// nothing if other programs cover them. Cheap enough to ask often: while the
+/// answer stays the same, so does the page.
+pub fn front_window() -> Option<String> {
+    imp::front_window()
+}
+
+/// The address shown in the frontmost of those: used to light the Grab button.
 pub fn front_url() -> Option<String> {
     imp::grab_front().map(with_scheme)
+}
+
+/// Left, top, right, bottom.
+#[cfg(any(windows, test))]
+type Bounds = [i32; 4];
+
+/// A browser with more of it covered than this is behind something.
+#[cfg(any(windows, test))]
+const MOST_COVERED: f32 = 0.15;
+
+/// How much of a window is covered by those above it, from 0 to 1. Measured on
+/// a grid of points, which is plenty here and takes overlaps in its stride.
+#[cfg(any(windows, test))]
+fn covered_share(window: Bounds, above: &[Bounds]) -> f32 {
+    const N: i32 = 24;
+    let [left, top, right, bottom] = window;
+    let mut covered = 0;
+    for i in 0..N {
+        for j in 0..N {
+            let x = left + (right - left) * (2 * i + 1) / (2 * N);
+            let y = top + (bottom - top) * (2 * j + 1) / (2 * N);
+            if above.iter().any(|b| x >= b[0] && x < b[2] && y >= b[1] && y < b[3]) {
+                covered += 1;
+            }
+        }
+    }
+    covered as f32 / (N * N) as f32
 }
 
 /// Addresses that are a video for certain, so no further check is needed
@@ -107,6 +139,20 @@ mod tests {
     use super::is_grab_target;
 
     #[test]
+    fn a_covered_browser_is_not_in_front() {
+        use super::{covered_share, MOST_COVERED};
+        let browser = [0, 0, 1920, 1080];
+        let seen = |above: &[[i32; 4]]| covered_share(browser, above) <= MOST_COVERED;
+        assert!(seen(&[]));
+        assert!(!seen(&[[0, 0, 1920, 1080]]), "covered completely");
+        assert!(!seen(&[[960, 0, 1920, 1080]]), "half covered");
+        assert!(!seen(&[[500, 200, 1300, 800]]), "an ordinary window on top");
+        assert!(!seen(&[[0, 0, 500, 500], [1400, 500, 1920, 1080]]), "two smaller ones together");
+        assert!(seen(&[[1500, 800, 1900, 1040]]), "a small player in the corner");
+        assert!(seen(&[[1920, 0, 3840, 1080]]), "a window beside it");
+    }
+
+    #[test]
     fn knows_which_addresses_need_no_check() {
         use super::surely_video;
         assert!(surely_video("https://www.youtube.com/watch?v=abc"));
@@ -151,6 +197,9 @@ mod imp {
     pub fn grab_front() -> Option<String> {
         None
     }
+    pub fn front_window() -> Option<String> {
+        None
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -187,6 +236,9 @@ mod imp {
 
     /// macOS gives no cheap way to tell which window sits right behind this
     /// one, so this is the same as `grab`.
+    pub fn front_window() -> Option<String> {
+        Some(String::new())
+    }
     pub fn grab_front() -> Option<String> {
         grab()
     }
@@ -195,6 +247,7 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use std::collections::VecDeque;
+    use super::{covered_share, Bounds, MOST_COVERED};
     use uiautomation::patterns::UIValuePattern;
     use uiautomation::types::{ControlType, Handle};
     use uiautomation::{UIAutomation, UIElement, UITreeWalker};
@@ -208,6 +261,7 @@ mod imp {
         fn GetClassNameW(hwnd: isize, buf: *mut u16, max: i32) -> i32;
         fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
         fn GetWindowTextLengthW(hwnd: isize) -> i32;
+        fn GetWindowTextW(hwnd: isize, buf: *mut u16, max: i32) -> i32;
         fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
     }
     #[link(name = "dwmapi")]
@@ -217,6 +271,8 @@ mod imp {
     const GWL_EXSTYLE: i32 = -20;
     const WS_EX_TOOLWINDOW: i32 = 0x80;
     const WS_EX_TOPMOST: i32 = 0x8;
+    const WS_EX_TRANSPARENT: i32 = 0x20;
+    const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
     const DWMWA_CLOAKED: u32 = 14;
     const GW_HWNDNEXT: u32 = 2;
 
@@ -300,46 +356,85 @@ mod imp {
             .or_else(|| pick_address(&collect_edits(walker, &root, false, 8000)))
     }
 
-    /// An ordinary program window a person would call "in front": on screen,
-    /// with a title, not this app's own, and not a helper or always-on-top strip.
-    fn is_app_window(hwnd: isize) -> bool {
+    /// A program's window that is on screen: with a title, not this app's own,
+    /// not a helper window, and not an overlay that clicks fall through.
+    fn on_screen(hwnd: isize) -> bool {
         unsafe {
             if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || GetWindowTextLengthW(hwnd) == 0 {
                 return false;
             }
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid == std::process::id() {
+            if pid == std::process::id() || extended_style(hwnd) & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT) != 0 {
                 return false;
             }
-            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-            if ex & (WS_EX_TOOLWINDOW | WS_EX_TOPMOST) != 0 {
-                return false;
-            }
-            // Store apps keep invisible "cloaked" windows around.
+            // Store apps and other virtual desktops keep "cloaked" windows around.
             let mut cloaked = 0u32;
             DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
             cloaked == 0
         }
     }
 
-    /// The address in the browser, if a browser is the frontmost program
-    /// window other than this app.
-    pub fn grab_front() -> Option<String> {
+    fn extended_style(hwnd: isize) -> i32 {
+        unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) }
+    }
+
+    /// Where a window is on screen, without its invisible borders.
+    fn bounds(hwnd: isize) -> Option<Bounds> {
+        let mut r = [0i32; 4];
+        let failed = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, r.as_mut_ptr() as *mut _, 16) };
+        (failed == 0).then_some(r)
+    }
+
+    fn title(hwnd: isize) -> String {
+        let mut buf = [0u16; 512];
+        let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+
+    /// Browser windows that can be seen, frontmost first: no other program
+    /// covers more than a sliver of them. Which window was clicked last does
+    /// not matter, and this app's own window doesn't count as covering.
+    /// (Many other programs are built like a browser and end up here too; they
+    /// have no address bar, so nothing is read from them.)
+    fn seen_browsers() -> Vec<isize> {
+        let mut found = Vec::new();
+        let mut above: Vec<Bounds> = Vec::new();
         let mut hwnd = unsafe { GetTopWindow(0) };
         while hwnd != 0 {
-            if is_app_window(hwnd) {
-                // This is the window right behind the app. A browser, or not?
-                if !BROWSER_CLASSES.contains(&class_name(hwnd).as_str()) {
-                    return None;
+            if on_screen(hwnd) {
+                if let Some(place) = bounds(hwnd) {
+                    // (always on top: a video popped out of its page, not the browser)
+                    let popped_out = extended_style(hwnd) & WS_EX_TOPMOST != 0;
+                    if !popped_out
+                        && BROWSER_CLASSES.contains(&class_name(hwnd).as_str())
+                        && covered_share(place, &above) <= MOST_COVERED
+                    {
+                        found.push(hwnd);
+                    }
+                    above.push(place);
                 }
-                let automation = UIAutomation::new().ok()?;
-                let walker = automation.get_control_view_walker().ok()?;
-                return address_of(&automation, &walker, hwnd);
             }
             hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
         }
-        None
+        found
+    }
+
+    /// Changes when a browser is covered or uncovered, or turns to another tab.
+    pub fn front_window() -> Option<String> {
+        let seen: Vec<String> = seen_browsers().into_iter().map(|h| format!("{h} {}", title(h))).collect();
+        (!seen.is_empty()).then(|| seen.join("\n"))
+    }
+
+    /// The address in the address bar of the frontmost one. Never looks inside
+    /// the page: a link in some text box there is not the page's own address.
+    pub fn grab_front() -> Option<String> {
+        let automation = UIAutomation::new().ok()?;
+        let walker = automation.get_control_view_walker().ok()?;
+        seen_browsers().into_iter().find_map(|hwnd| {
+            let root = automation.element_from_handle(Handle::from(hwnd)).ok()?;
+            pick_address(&collect_edits(&walker, &root, true, 3000)).filter(|a| looks_like_url(a))
+        })
     }
 
     pub fn grab() -> Option<String> {

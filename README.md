@@ -140,9 +140,11 @@ A finished download shows what was saved and how big it is, for example
   or `Title [id] 320k.mp3`. Downloading the same video again at a different
   quality makes a second file. Downloading it again at the same quality is
   skipped, because that file already exists.
-- **Grab from browser glows** on Windows when the browser is the window right
-  behind the app and is on a page with a video. With another program in front
-  of the browser it stays dark. YouTube video pages light it at once. On other
+- **Grab from browser glows** on Windows when you can see a browser on screen
+  and it is on a page with a video. With another program covering more than a
+  small part of the browser, another tab open, or a video you have already
+  downloaded at the chosen quality since starting the app, it stays dark.
+  Pressing it still works. YouTube video pages light it at once. On other
   known video sites (Vimeo, Twitch, TikTok, X, Reddit and so on) the app first
   asks yt-dlp, without downloading, whether that page really has a video; this
   happens once per page and only for those sites, never for ordinary browsing.

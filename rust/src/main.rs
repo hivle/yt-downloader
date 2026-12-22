@@ -639,13 +639,19 @@ fn page_has_video(url: &str) -> bool {
 }
 
 /// Lights Grab from browser when the browser is on a video page, unless that
-/// same link has been copied: then the Download button is already offering it,
-/// and two glowing buttons for one video only raise the question of which.
+/// video was already downloaded at the current quality, or its link has been
+/// copied: then the Download button is already offering it, and two glowing
+/// buttons for one video only raise the question of which.
 fn refresh_grab_light(ui: &AppWindow, shared: &Shared) {
-    let same = |a: &str, b: &str| a.trim_end_matches('/') == b.trim_end_matches('/');
     let page = shared.browser_url.lock().unwrap().clone();
     let copied = shared.clip_urls.lock().unwrap();
-    let ready = page.map(|p| !copied.iter().any(|c| same(c, &p))).unwrap_or(false);
+    let taken = shared.taken.lock().unwrap();
+    let ready = page
+        .map(|p| {
+            !taken.contains(&request_key(&p, &current_choice(ui)))
+                && !copied.iter().any(|c| page_id(c) == page_id(&p))
+        })
+        .unwrap_or(false);
     if ui.get_grab_ready() != ready {
         ui.set_grab_ready(ready);
     }
@@ -1002,8 +1008,40 @@ fn friendly_error(raw: &str) -> String {
     }
 }
 
+/// The same video has many addresses on YouTube (short links, a time to start
+/// at, the playlist it was opened from): this is one name for all of them.
+fn page_id(url: &str) -> String {
+    let re = Regex::new(
+        r"^https?://(?:(?:www\.|m\.|music\.)?youtube\.com/(?:watch\?(?:[^#]*&)?v=|shorts/|live/)|youtu\.be/)([\w-]+)",
+    )
+    .unwrap();
+    match re.captures(url) {
+        Some(c) => format!("youtube:{}", &c[1]),
+        None => url.trim_end_matches('/').to_string(),
+    }
+}
+
+/// The current choices in the window, as a request without a link: for asking
+/// whether a link was already taken with these.
+fn current_choice(ui: &AppWindow) -> Request {
+    let q = QUALITIES[selected_quality(ui)];
+    Request {
+        url: String::new(),
+        out_dir: String::new(),
+        height: q.1.into(),
+        audio: q.2.into(),
+        audio_quality: q.3.into(),
+        premium: q.4,
+        premium_name: false,
+        playlist: false,
+        browser: None,
+        auto_sign_in: false,
+    }
+}
+
 /// What tells two downloads apart: the same link at another quality is a new one.
 fn request_key(url: &str, req: &Request) -> String {
+    let url = page_id(url);
     format!("{url}|{}|{}|{}|{}", req.height, req.audio, req.audio_quality, req.premium)
 }
 
@@ -1538,6 +1576,13 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
 
+    // Diagnostic: print what the Grab button's light goes by, then exit.
+    if std::env::args().nth(1).as_deref() == Some("--print-front-url") {
+        println!("window: {}", browser::front_window().unwrap_or_else(|| "(no browser in sight)".into()));
+        println!("address: {}", browser::front_url().unwrap_or_else(|| "(none)".into()));
+        return Ok(());
+    }
+
     // macOS keeps its own close/minimize/zoom buttons, laid over the app's header.
     #[cfg(target_os = "macos")]
     {
@@ -1893,19 +1938,7 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(ui) = weak.upgrade() {
                 // A link already downloaded at the current quality isn't offered
                 // again just because it is still on the clipboard.
-                let q = QUALITIES[selected_quality(&ui)];
-                let probe = Request {
-                    url: String::new(),
-                    out_dir: String::new(),
-                    height: q.1.into(),
-                    audio: q.2.into(),
-                    audio_quality: q.3.into(),
-                    premium: q.4,
-                    premium_name: false,
-                    playlist: false,
-                    browser: None,
-                    auto_sign_in: false,
-                };
+                let probe = current_choice(&ui);
                 let taken = shared.taken.lock().unwrap();
                 let fresh: Vec<String> =
                     extract_urls(&text).into_iter().filter(|u| !taken.contains(&request_key(u, &probe))).collect();
@@ -2316,24 +2349,34 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
-    // Light up the Grab button while the browser, as the window right behind
-    // this one, is on a page with a video. The address is held only while it is
+    // Light up the Grab button while a browser that can be seen on screen is on
+    // a page with a video. The address is held only while it is
     // lit, and is not saved or sent anywhere.
     if browser::supported() {
         let weak = ui.as_weak();
         let shared = shared.clone();
         std::thread::spawn(move || {
+            // Reading an address is the costly part (on macOS it asks the
+            // browser), so in between only the window and its title are looked at.
+            const READ_EVERY: Duration = Duration::from_millis(2500);
+            let tick = Duration::from_millis(if cfg!(windows) { 700 } else { 2500 });
             let mut last: Option<String> = None;
+            let mut seen: Option<String> = None;
+            let mut address: Option<String> = None;
+            let mut read_at = std::time::Instant::now();
             // Pages already checked for a video, so each is asked about once.
-            let mut checked: HashMap<String, bool> = HashMap::new();
+            // No answer yet: still being checked, and dark until then.
+            let checked: Arc<Mutex<HashMap<String, Option<bool>>>> = Arc::default();
             loop {
-                std::thread::sleep(Duration::from_millis(2500));
+                std::thread::sleep(tick);
                 // Find out whether the window is minimized; nothing to light then.
                 {
                     let shared = shared.clone();
                     if weak
                         .upgrade_in_event_loop(move |ui| {
-                            shared.minimized.store(ui.window().is_minimized(), Ordering::Relaxed)
+                            shared.minimized.store(ui.window().is_minimized(), Ordering::Relaxed);
+                            // (a download or another quality may have changed the answer)
+                            refresh_grab_light(&ui, &shared);
                         })
                         .is_err()
                     {
@@ -2343,18 +2386,39 @@ fn main() -> Result<(), slint::PlatformError> {
                 let watching = shared.watch_browser.load(Ordering::Relaxed)
                     && !shared.window_hidden.load(Ordering::Relaxed)
                     && !shared.minimized.load(Ordering::Relaxed);
-                let page = if watching { browser::front_url().filter(|u| browser::is_grab_target(u)) } else { None };
-                let page = page.filter(|url| {
+                let window = if watching { browser::front_window() } else { None };
+                if window.is_none() {
+                    address = None;
+                } else if window != seen || read_at.elapsed() >= READ_EVERY {
+                    address = browser::front_url().filter(|u| browser::is_grab_target(u));
+                    read_at = std::time::Instant::now();
+                }
+                seen = window;
+                let page = address.clone().filter(|url| {
                     if browser::surely_video(url) {
                         return true;
                     }
                     if tools::ytdlp_path().is_none() {
                         return false; // still setting up: ask again next time round
                     }
-                    if checked.len() > 300 {
-                        checked.clear();
+                    let mut known = checked.lock().unwrap();
+                    if let Some(answer) = known.get(url) {
+                        return *answer == Some(true);
                     }
-                    *checked.entry(url.clone()).or_insert_with(|| page_has_video(url))
+                    // One check at a time; the light must not wait for it.
+                    if known.values().any(|answer| answer.is_none()) {
+                        return false;
+                    }
+                    if known.len() > 300 {
+                        known.clear();
+                    }
+                    known.insert(url.clone(), None);
+                    let (checked, url) = (checked.clone(), url.clone());
+                    std::thread::spawn(move || {
+                        let answer = page_has_video(&url);
+                        checked.lock().unwrap().insert(url, Some(answer));
+                    });
+                    false
                 });
                 if page != last {
                     last = page.clone();
@@ -2657,6 +2721,23 @@ mod tests {
             "https://i.ytimg.com/vi/abc-_123XYZ/mqdefault.jpg"
         );
         assert_eq!(small_thumbnail("https://example.com/t.jpg"), "https://example.com/t.jpg");
+    }
+
+    #[test]
+    fn one_video_has_one_name() {
+        use super::page_id;
+        let id = page_id("https://www.youtube.com/watch?v=ab-_1");
+        for same in [
+            "https://youtu.be/ab-_1?si=xyz",
+            "https://www.youtube.com/watch?v=ab-_1&t=42s",
+            "https://m.youtube.com/watch?list=PL1&v=ab-_1",
+            "https://www.youtube.com/shorts/ab-_1",
+        ] {
+            assert_eq!(page_id(same), id, "{same}");
+        }
+        assert_ne!(page_id("https://youtu.be/other"), id);
+        assert_ne!(page_id("https://www.youtube.com/playlist?list=PL1"), id);
+        assert_eq!(page_id("https://vimeo.com/1/"), "https://vimeo.com/1");
     }
 
     #[test]
