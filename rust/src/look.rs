@@ -1,5 +1,6 @@
 //! What is behind a link, found out before anything is downloaded: whether there
-//! is a video, and its title and picture.
+//! is a video, and its title and picture. Used for the light of the Download and
+//! Grab buttons and for what is shown under them.
 
 use serde::Deserialize;
 use slint::{Rgb8Pixel, SharedPixelBuffer};
