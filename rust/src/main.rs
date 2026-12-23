@@ -1158,15 +1158,23 @@ fn quality_suffix(req: &Request) -> String {
         "" if req.premium_name => "%(short_side,height& {}p|)s premium".to_string(),
         "" => "%(short_side,height& {}p|)s".to_string(),
         "mp3" if !req.audio_quality.is_empty() => format!(" {}", req.audio_quality.to_lowercase()),
-        // Said for these too: with nothing said, a video whose site doesn't tell
-        // its resolution would have the same name, and be taken for the source
-        // to make the audio from, and be deleted after that.
-        "best" => " best audio".to_string(),
-        _ => " audio".to_string(),
+        // Usually nothing: the ending tells them apart. See `made_from_video`.
+        "best" => "%(from_video& best audio|)s".to_string(),
+        _ => "%(from_video& audio|)s".to_string(),
     }
 }
 
 const PREMIUM_SORT: &str = "res,fps,source";
+
+/// Sets the field `from_video` when audio isn't there by itself and has to be
+/// taken out of a video. On a site that doesn't tell resolutions, that video has
+/// the name of one saved earlier, which would be used for it and deleted after:
+/// such audio gets a name of its own. (For M4A, only audio that is M4A already
+/// needs nothing done to it.)
+fn made_from_video(audio: &str) -> String {
+    let as_it_is = if audio == "best" { "none/" } else { "none/m4a$" };
+    format!("video:%(vcodec)s/%(ext)s:^(?!{as_it_is})(?P<from_video>.+)$")
+}
 
 /// Resolutions are named after a picture's shorter side: a vertical 1080x1920 is
 /// 1080p too. For those this sets the field `short_side`, before the file is
@@ -1385,6 +1393,10 @@ fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
     .map(|s| s.to_string())
     .collect();
 
+    if !req.audio.is_empty() {
+        args.push("--parse-metadata".into());
+        args.push(made_from_video(&req.audio));
+    }
     args.push("-f".into());
     args.push(format);
     args.push("-o".into());
@@ -3877,8 +3889,10 @@ mod tests {
         assert_eq!(quality_suffix(&request("", "")), "%(short_side,height& {}p|)s");
         assert_eq!(quality_suffix(&request("mp3", "320K")), " 320k");
         assert_eq!(quality_suffix(&request("mp3", "128K")), " 128k");
-        assert_eq!(quality_suffix(&request("m4a", "")), " audio");
-        assert_eq!(quality_suffix(&request("best", "")), " best audio");
+        // Said only for audio that has to be taken out of a video: anything else
+        // keeps the name it had in every version, or it would be downloaded again.
+        assert_eq!(quality_suffix(&request("m4a", "")), "%(from_video& audio|)s");
+        assert_eq!(quality_suffix(&request("best", "")), "%(from_video& best audio|)s");
         // Premium and regular 1080p of the same video must not share a file name.
         let mut premium = request("", "");
         premium.premium = true;
