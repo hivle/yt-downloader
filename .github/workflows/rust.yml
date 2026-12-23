@@ -146,6 +146,7 @@ jobs:
       # even while Edge is the one clicked last? (Reported, not required.)
       - name: Covered browser check (Windows)
         if: matrix.name == 'windows'
+        timeout-minutes: 5
         continue-on-error: true
         shell: pwsh
         run: |
@@ -170,6 +171,7 @@ jobs:
       # Edge is still open on a known page: check "Grab from browser" reads its address.
       - name: Grab-from-browser check (Windows)
         if: matrix.name == 'windows'
+        timeout-minutes: 5
         shell: pwsh
         run: |
           $p = Start-Process -FilePath rust\target\release\yt-downloader.exe -ArgumentList "--print-browser-url" -RedirectStandardOutput grab.txt -PassThru -Wait
@@ -182,6 +184,7 @@ jobs:
       # (not "Windows PowerShell")? Windows keeps a history per sender.
       - name: Notification check (Windows)
         if: matrix.name == 'windows'
+        timeout-minutes: 5
         continue-on-error: true
         shell: powershell
         run: |
@@ -198,6 +201,7 @@ jobs:
       # with an awkward name.
       - name: One copy, tray and uninstall check (Windows)
         if: matrix.name == 'windows'
+        timeout-minutes: 5
         shell: pwsh
         run: |
           Add-Type @"

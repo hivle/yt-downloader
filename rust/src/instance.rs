@@ -14,17 +14,28 @@ pub struct Only {
     lock: imp::Lock,
 }
 
-/// Claims the place of the only copy, waiting up to `patience` for one that is
-/// on its way out (after an update, the new version starts before the old one
-/// has ended). None means another copy is running; it has been told.
-pub fn claim(link: &str, patience: Duration) -> Option<Only> {
+/// Claims the place of the only copy. None means another copy is running; it
+/// has been told to open, with `link`.
+///
+/// After an update (`relaunched`) the new version starts before the old one has
+/// ended, so that is waited for. Otherwise the other copy is told at once; but it
+/// may be just closing, and then this one takes over after all.
+pub fn claim(link: &str, relaunched: bool) -> Option<Only> {
     let started = Instant::now();
+    let patience = Duration::from_secs(if relaunched { 15 } else { 3 });
+    let mut told = false;
     loop {
         if let Some(lock) = imp::Lock::take() {
+            if told {
+                imp::take_back();
+            }
             return Some(Only { lock });
         }
-        if started.elapsed() >= patience {
+        if !told && (!relaunched || started.elapsed() >= patience) {
+            told = true;
             imp::tell_other(link);
+        }
+        if started.elapsed() >= patience {
             return None;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -82,6 +93,9 @@ mod imp {
             let _ = stream.write_all(link.as_bytes());
         }
     }
+
+    /// (nothing is left lying around: the other copy heard it or it didn't)
+    pub fn take_back() {}
 
     pub fn listen(hear: impl Fn(String)) {
         let path = socket();
@@ -154,6 +168,12 @@ mod imp {
             AllowSetForegroundWindow(ANY_PROCESS);
             SetEvent(event());
         }
+    }
+
+    /// The message was for a copy that has ended: don't hear it oneself.
+    pub fn take_back() {
+        let _ = std::fs::remove_file(super::data_file("open-request.txt"));
+        unsafe { WaitForSingleObject(event(), 0) };
     }
 
     pub fn listen(hear: impl Fn(String)) {

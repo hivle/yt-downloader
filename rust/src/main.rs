@@ -371,6 +371,10 @@ struct Request {
     premium: bool,
     /// Mark the file name as Premium (set once a check confirmed it is).
     premium_name: bool,
+    /// Taken in place of a Premium version that couldn't be had: with it, the
+    /// wish for Premium is settled as well.
+    #[serde(default)]
+    instead_of_premium: bool,
     playlist: bool,
     /// Browser whose saved login this attempt uses, if any.
     #[serde(skip)]
@@ -396,10 +400,10 @@ struct Shared {
     /// Jobs running or waiting, so that they aren't lost when the app closes
     /// and the same download isn't started twice.
     active: Mutex<HashMap<i32, Request>>,
-    /// Where each job is writing, for clearing up what a cancelled one leaves.
-    targets: Mutex<HashMap<i32, PathBuf>>,
-    /// Under which name (see `request_key`) each job was put in `taken`.
-    keys: Mutex<HashMap<i32, String>>,
+    /// What each job is writing and hasn't finished.
+    targets: Mutex<HashMap<i32, Unfinished>>,
+    /// Under which names (see `request_key`) each job was put in `taken`.
+    keys: Mutex<HashMap<i32, Vec<String>>>,
     /// Set and signalled to have the upkeep of yt-dlp done now (see `start_setup`).
     upkeep: (Mutex<bool>, Condvar),
     cancelled: Mutex<HashSet<i32>>,
@@ -443,7 +447,48 @@ struct Shared {
     window_hidden: AtomicBool,
 }
 
+/// A file that is being made, for clearing up if it never gets done.
+#[derive(Clone, Serialize, Deserialize)]
+struct Unfinished {
+    /// The file as it is downloaded. Its parts have names that begin like it.
+    target: PathBuf,
+    /// Files that weren't there before, so if they are now, this job made them:
+    /// the one above, and what it may be turned into (an MP3 is written under its
+    /// final name from the start, so half of one looks just like a whole one).
+    made: Vec<PathBuf>,
+}
+
+impl Unfinished {
+    fn new(target: PathBuf, audio: bool) -> Unfinished {
+        let mut made = vec![target.clone()];
+        if audio {
+            made.extend(["mp3", "m4a", "opus", "ogg", "aac", "flac", "wav"].map(|e| target.with_extension(e)));
+        }
+        made.retain(|p| !p.exists());
+        Unfinished { target, made }
+    }
+
+    /// Deletes half-converted files. What was downloaded so far stays, for the
+    /// next try to go on with.
+    fn drop_converted(&self) {
+        for file in self.made.iter().filter(|p| **p != self.target && p.exists()) {
+            if let Err(e) = std::fs::remove_file(file) {
+                log_line(&format!("Couldn't delete the unfinished {}: {e}", file.display()));
+            }
+        }
+    }
+}
+
 impl Shared {
+    /// Lets the buttons offer again what a job was started for.
+    fn offer_again(&self, id: i32) {
+        let keys = self.keys.lock().unwrap().remove(&id).unwrap_or_default();
+        let mut taken = self.taken.lock().unwrap();
+        for key in keys {
+            taken.remove(&key);
+        }
+    }
+
     fn is_cancelled(&self, id: i32) -> bool {
         self.quitting.load(Ordering::SeqCst) || self.cancelled.lock().unwrap().contains(&id)
     }
@@ -663,9 +708,9 @@ struct HistoryEntry {
     retry: Option<Request>,
     #[serde(default)]
     cancelled: bool,
-    /// Where an unfinished download was writing.
+    /// What an unfinished download was writing.
     #[serde(default)]
-    target: Option<PathBuf>,
+    unfinished: Option<Unfinished>,
 }
 
 const HISTORY_LIMIT: usize = 200;
@@ -717,7 +762,7 @@ fn save_history(ui: &AppWindow, shared: &Shared) {
                 detail: j.detail.to_string(),
                 retry: if j.active { active.get(&j.id) } else { failed.get(&j.id) }.cloned(),
                 cancelled: j.cancelled,
-                target: targets.get(&j.id).cloned(),
+                unfinished: targets.get(&j.id).cloned(),
             })
             .collect();
     });
@@ -771,8 +816,9 @@ fn load_history(ui: &AppWindow, shared: &Shared) -> i32 {
             if let Some(req) = entry.retry {
                 shared.failed_requests.lock().unwrap().insert(id, req);
             }
-            if let Some(target) = entry.target {
-                shared.targets.lock().unwrap().insert(id, target);
+            if let Some(unfinished) = entry.unfinished {
+                unfinished.drop_converted();
+                shared.targets.lock().unwrap().insert(id, unfinished);
             }
         }
     });
@@ -889,19 +935,21 @@ fn drop_thumbnail(shared: &Shared, id: i32) {
 }
 
 /// Deletes what an unfinished download left in the save folder: the parts it was
-/// made of, never a finished file. `target` is the file it would have become.
+/// made of, never a file that was there before or was finished.
 fn discard_unfinished(shared: &Shared, id: i32) {
-    let Some(target) = shared.targets.lock().unwrap().remove(&id) else { return };
-    let stem = |p: &Path| p.with_extension("");
+    let Some(unfinished) = shared.targets.lock().unwrap().remove(&id) else { return };
+    let target = &unfinished.target;
     // Another download may be writing the same file.
-    if shared.targets.lock().unwrap().values().any(|t| stem(t) == stem(&target)) {
+    if shared.targets.lock().unwrap().values().any(|u| u.target.with_extension("") == target.with_extension("")) {
         return;
     }
+    unfinished.drop_converted();
+    let made_target = unfinished.made.contains(target);
     let (Some(dir), Some(name)) = (target.parent(), target.file_stem().map(|n| n.to_string_lossy().into_owned())) else { return };
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
-        if file.strip_prefix(&name).is_some_and(is_leftover) {
+        if file.strip_prefix(&name).is_some_and(is_leftover) || (made_target && entry.path() == *target) {
             if let Err(e) = std::fs::remove_file(entry.path()) {
                 log_line(&format!("Couldn't delete the unfinished {file}: {e}"));
             }
@@ -913,7 +961,7 @@ fn discard_unfinished(shared: &Shared, id: i32) {
 /// "….mp4.part", "….f137.mp4", "….f140.m4a.part-Frag12", "….temp.mp4", "….mp4.ytdl".
 fn is_leftover(rest: &str) -> bool {
     static LEFTOVER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?:(?:\.f[\w-]+)?\.\w{2,5}\.(?:part|ytdl)(?:-Frag\d+)?(?:\.part)?|\.f[\w-]+\.\w{2,5}|\.temp\.\w{2,5})$").unwrap()
+        Regex::new(r"^(?:(?:\.f[\w=.-]+?)?\.\w{2,5}\.(?:part|ytdl)(?:-Frag\d+)?(?:\.part)?|\.f[\w=.-]+?\.\w{2,5}|\.temp\.\w{2,5})$").unwrap()
     });
     LEFTOVER.is_match(rest)
 }
@@ -1108,7 +1156,11 @@ fn quality_suffix(req: &Request) -> String {
         "" if req.premium_name => "%(short_side,height& {}p|)s premium".to_string(),
         "" => "%(short_side,height& {}p|)s".to_string(),
         "mp3" if !req.audio_quality.is_empty() => format!(" {}", req.audio_quality.to_lowercase()),
-        _ => String::new(),
+        // Said for these too: with nothing said, a video whose site doesn't tell
+        // its resolution would have the same name, and be taken for the source
+        // to make the audio from, and be deleted after that.
+        "best" => " best audio".to_string(),
+        _ => " audio".to_string(),
     }
 }
 
@@ -1411,6 +1463,7 @@ fn current_choice(ui: &AppWindow) -> Request {
         audio_quality: q.3.into(),
         premium: q.4,
         premium_name: false,
+        instead_of_premium: false,
         playlist: false,
         browser: None,
         auto_sign_in: false,
@@ -1461,25 +1514,29 @@ fn run_job(weak: Weak<AppWindow>, shared: Arc<Shared>, id: i32, req: Request) {
     let missing = shared.missing.lock().unwrap().remove(&id);
     let ok = matches!(outcome, Outcome::Done | Outcome::Partly(..));
     let cancelled = matches!(outcome, Outcome::Cancelled);
-    if ok {
-        shared.targets.lock().unwrap().remove(&id);
-    } else {
+    let whole = matches!(outcome, Outcome::Done);
+    if !ok {
         // Not downloaded after all: let the buttons offer the link again.
-        if let Some(key) = shared.keys.lock().unwrap().remove(&id) {
-            shared.taken.lock().unwrap().remove(&key);
-        }
+        shared.offer_again(id);
+    }
+    if !whole {
+        // (for a playlist, trying again gets the videos that are missing)
         let again = Request { browser: None, premium_name: false, ..req.clone() };
         shared.failed_requests.lock().unwrap().insert(id, again);
     }
     if cancelled {
-        // (after a failure they stay: trying again goes on where it stopped)
         discard_unfinished(&shared, id);
+    } else if whole {
+        shared.targets.lock().unwrap().remove(&id);
+    } else if let Some(unfinished) = shared.targets.lock().unwrap().get(&id) {
+        // The rest stays: trying again goes on where it stopped.
+        unfinished.drop_converted();
     }
     let done = done_text(&req, height.as_deref(), &files, note, missing);
     update_job(&weak, id, move |job| {
         job.active = false;
         job.has_file = !files.is_empty();
-        job.can_retry = !ok;
+        job.can_retry = !whole;
         match outcome {
             Outcome::Done | Outcome::Partly(..) => {
                 job.progress = 1.0;
@@ -1577,7 +1634,13 @@ fn run_job_inner(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Re
     let Some(_turn) = wait_for_turn(weak, shared, id) else { return Outcome::Cancelled };
     let outcome = if req.premium { premium_download(weak, shared, id, req) } else { regular_download(weak, shared, id, req) };
     if let Outcome::Partly(n, error) = &outcome {
-        let why = if error_needs_sign_in(error) { " (sign-in needed)" } else { "" };
+        let plain = friendly_error(error);
+        let why = match () {
+            _ if error_needs_sign_in(error) => " (sign-in needed)",
+            _ if plain.starts_with("No connection") => " (connection lost)",
+            _ if plain.starts_with("The disk is full") => " (the disk is full)",
+            _ => "",
+        };
         shared.missing.lock().unwrap().insert(id, format!("{n} couldn't be downloaded{why}"));
     }
     outcome
@@ -1620,8 +1683,15 @@ fn premium_download(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: 
         }
         let attempt = Request { browser: Some(browser.to_string()), premium_name: confirmed, ..req.clone() };
         match download(weak, shared, id, &attempt) {
-            // This login wasn't enough for a playlist; another may be.
-            Outcome::Failed(error) if !confirmed && error_needs_sign_in(&error) => last_error = Some(error),
+            // Nothing at all from a playlist with this login, or the login can't
+            // even be read: another may do better. (What is said about reading
+            // logins is the least helpful, so anything else goes before it.)
+            Outcome::Failed(error) if !confirmed => {
+                let about_login = |e: &str| e.contains("cookie") || e.contains("decrypt");
+                if last_error.as_deref().is_none_or(about_login) {
+                    last_error = Some(error);
+                }
+            }
             Outcome::Done => {
                 let note = if confirmed { "Premium quality".to_string() } else { format!("signed in with {browser}") };
                 shared.notes.lock().unwrap().insert(id, note);
@@ -1737,6 +1807,7 @@ fn download(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request
     });
 
     let mut progress = progress::Progress::default();
+    let mut saved = false; // whether this very run saved anything
     let mut spoke = false; // whether it got as far as saying anything of its own
     if let Some(stdout) = child.stdout.take() {
         for raw in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
@@ -1761,13 +1832,15 @@ fn download(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request
             } else if let Some(height) = line.strip_prefix(HEIGHT_PREFIX) {
                 shared.heights.lock().unwrap().insert(id, height.trim().to_string());
             } else if let Some(target) = line.strip_prefix(TARGET_PREFIX) {
-                shared.targets.lock().unwrap().insert(id, target.into());
+                shared.targets.lock().unwrap().insert(id, Unfinished::new(target.into(), !req.audio.is_empty()));
             } else if let Some(url) = line.strip_prefix(THUMB_PREFIX) {
                 fetch_thumbnail(weak, shared, id, url.trim());
             } else if let Some(path) = line.strip_prefix(FILE_PREFIX) {
                 // (told again for a file that was already there from an earlier try)
                 let mut files = shared.files.lock().unwrap();
                 let files = files.entry(id).or_default();
+                saved = true;
+                shared.targets.lock().unwrap().remove(&id); // (that one is done)
                 if !path.is_empty() && !files.iter().any(|f| f.as_os_str() == path) {
                     files.push(path.into());
                 }
@@ -1806,27 +1879,36 @@ fn download(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request
     }
     match status {
         Ok(s) if s.success() => Outcome::Done,
-        Ok(_) if req.playlist && shared.files.lock().unwrap().get(&id).is_some_and(|f| !f.is_empty()) => {
-            Outcome::Partly(count.max(1), error)
-        }
-        Ok(_) if error.is_empty() && !spoke => {
-            repair_ytdlp(shared);
-            Outcome::Failed("yt-dlp didn't start properly. It is being installed again, so retry in a minute".into())
-        }
+        Ok(_) if req.playlist && saved => Outcome::Partly(count.max(1), error),
+        Ok(_) if error.is_empty() && !spoke => Outcome::Failed(
+            if repair_ytdlp(shared) {
+                "yt-dlp didn't start properly. It is being installed again, so retry in a minute"
+            } else {
+                "yt-dlp doesn't start, also after installing it again. An antivirus program may be blocking it"
+            }
+            .into(),
+        ),
         Ok(_) if error.is_empty() => Outcome::Failed("Download failed: the log has the details".into()),
         Ok(_) => Outcome::Failed(error),
         Err(e) => Outcome::Failed(format!("yt-dlp stopped unexpectedly: {e}")),
     }
 }
 
-/// Has a damaged yt-dlp replaced, once per run of the app at most.
-fn repair_ytdlp(shared: &Shared) {
-    static TRIED: AtomicBool = AtomicBool::new(false);
-    if !TRIED.swap(true, Ordering::Relaxed) {
-        log_line("yt-dlp seems to be damaged: installing it again.");
-        tools::recheck_ytdlp(true);
-        shared.ask_for_upkeep();
+/// Has a damaged yt-dlp replaced, unless that was only just tried. True if it is
+/// going to be.
+fn repair_ytdlp(shared: &Shared) -> bool {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    let ago = last.map(|t| t.elapsed());
+    if ago.is_some_and(|t| t < Duration::from_secs(600)) {
+        // (the first minute or so, it is still being done)
+        return ago.is_some_and(|t| t < Duration::from_secs(90));
     }
+    *last = Some(Instant::now());
+    log_line("yt-dlp seems to be damaged: installing it again.");
+    tools::recheck_ytdlp(true);
+    shared.ask_for_upkeep();
+    true
 }
 
 /// Does `work` while telling in the status bar which file is being fetched and
@@ -1860,9 +1942,25 @@ fn with_setup_progress(weak: &Weak<AppWindow>, work: impl FnOnce()) {
     let _ = teller.join();
 }
 
+/// How long to wait before trying something again that failed `times` in a row.
+/// When the other side just can't be reached, trying costs nothing; but what
+/// arrives and then can't be put in place would be downloaded over and over.
+fn try_again_in(times: u32, unreachable: bool) -> Duration {
+    let minutes = |m: u64| Duration::from_secs(m * 60);
+    match (times, unreachable) {
+        (0 | 1, _) => Duration::from_secs(20),
+        (_, true) => minutes(1),
+        (2, _) => minutes(1),
+        (3, _) => minutes(5),
+        (4, _) => minutes(30),
+        _ => minutes(180),
+    }
+}
+
 /// Puts yt-dlp and ffmpeg in place, then looks after them, and after news of a
 /// newer version of the app, for as long as the app runs.
 fn start_setup(weak: Weak<AppWindow>, shared: Arc<Shared>) {
+    const USUAL: Duration = Duration::from_secs(3 * 3600);
     std::thread::spawn(move || {
         let log = |line: String| log_line(&line);
         let tell_version = || {
@@ -1878,113 +1976,145 @@ fn start_setup(weak: Weak<AppWindow>, shared: Arc<Shared>) {
             *lock.lock().unwrap() = true;
             cv.notify_all();
         };
-        let ffmpeg_missing = || tools::find_ffmpeg().is_none();
-        let get_ffmpeg = || {
-            if let Err(e) = tools::ensure_ffmpeg(&log) {
-                log(format!("ffmpeg setup error: {e}"));
+        // Only a reminder: nothing is downloaded or installed here.
+        let app_checked: Cell<Option<Instant>> = Cell::new(None);
+        let look_for_app_update = || {
+            if app_checked.get().is_some_and(|t| t.elapsed() < USUAL) {
+                return;
+            }
+            app_checked.set(Some(Instant::now()));
+            match updates::newer_build() {
+                Ok(Some(build)) => {
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        // Not again for a version already offered (and perhaps put
+                        // off with "Later"), nor while one is installing.
+                        if build as i32 <= ui.get_update_build() || ui.get_update_done() {
+                            return;
+                        }
+                        ui.set_update_build(build as i32);
+                        ui.set_update_text(format!("A newer version of the app is available (version {build}).").into());
+                        ui.set_update_button(
+                            if updates::can_self_install() { "Update now" } else { "Open download page" }.into(),
+                        );
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => log(format!("Couldn't check for a newer app version: {e}")),
             }
         };
+        // Tries to get ffmpeg if it is missing, says so if it still is, and gives
+        // the time to try again.
+        let ffmpeg_failures = Cell::new(0);
+        let see_to_ffmpeg = || -> Option<Duration> {
+            let mut next = None;
+            if tools::find_ffmpeg().is_none() {
+                if let Err(e) = tools::ensure_ffmpeg(&log) {
+                    log(format!("ffmpeg setup error: {e}"));
+                    ffmpeg_failures.set(ffmpeg_failures.get() + 1);
+                    next = Some(try_again_in(ffmpeg_failures.get(), e.is::<tools::Unreachable>()));
+                }
+            }
+            next
+        };
         let tell_ffmpeg = || {
-            if ffmpeg_missing() {
+            if tools::find_ffmpeg().is_none() {
                 set_standing_status(&weak, "ffmpeg is still missing: quality is limited and there's no audio conversion", false);
             } else {
                 set_standing_status(&weak, "", true);
             }
         };
 
-        if tools::ytdlp_path().is_none() || ffmpeg_missing() {
-            set_standing_status(&weak, "Setting up yt-dlp and ffmpeg…", true);
-        }
-        // Without yt-dlp nothing works, so keep trying until it is there.
-        loop {
-            with_setup_progress(&weak, || {
-                if let Err(e) = tools::ensure_ytdlp(&log) {
-                    log(format!("yt-dlp setup error: {e}"));
-                }
-            });
-            if tools::ytdlp_path().is_some() {
-                break;
-            }
-            if !tools::ytdlp_available() {
-                set_standing_status(&weak, "There is no ready-made yt-dlp for this kind of computer", false);
-                break;
-            }
-            set_standing_status(&weak, "yt-dlp couldn't be downloaded. Check your internet; trying again soon", false);
-            wait_for_upkeep(&shared, Duration::from_secs(20));
-        }
-        if tools::ytdlp_path().is_some() {
-            if ffmpeg_missing() {
-                with_setup_progress(&weak, get_ffmpeg);
-            }
-            tell_ffmpeg();
-        }
         tell_version();
-        let_downloads_go();
         updates::cleanup_after_update();
+        let mut next: Option<Duration> = None;
+        if tools::ytdlp_path().is_none() || tools::find_ffmpeg().is_none() {
+            set_standing_status(&weak, "Setting up yt-dlp and ffmpeg…", true);
+            // Without yt-dlp nothing works, so keep trying until it is there.
+            let mut failures = 0;
+            while tools::ytdlp_path().is_none() {
+                let mut result = Ok(());
+                with_setup_progress(&weak, || {
+                    result = tools::fetch_ytdlp(&log).and_then(|_| tools::place_ytdlp(&log));
+                });
+                let Err(e) = result else { break };
+                log(format!("yt-dlp setup error: {e}"));
+                if !tools::ytdlp_available() {
+                    set_standing_status(&weak, "There is no ready-made yt-dlp for this kind of computer", false);
+                    break;
+                }
+                let unreachable = e.is::<tools::Unreachable>();
+                let problem = if unreachable {
+                    "yt-dlp couldn't be downloaded. Check your internet; trying again soon"
+                } else {
+                    "yt-dlp couldn't be put in place. Check the disk space and your antivirus; trying again later"
+                };
+                set_standing_status(&weak, problem, false);
+                failures += 1;
+                look_for_app_update();
+                wait_for_upkeep(&shared, try_again_in(failures, unreachable));
+            }
+            if tools::ytdlp_path().is_some() {
+                with_setup_progress(&weak, || next = see_to_ffmpeg());
+                tell_ffmpeg();
+            }
+            tell_version();
+        } else {
+            set_standing_status(&weak, "", true);
+        }
+        let_downloads_go();
 
         // From here on: a look at everything every few hours, or sooner when
-        // something is missing or a download asks for it.
-        const USUAL: Duration = Duration::from_secs(3 * 3600);
-        let mut app_checked: Option<Instant> = None;
-        // (all of the below was done a moment ago)
-        let mut just_set_up = true;
+        // something is missing or a download asks for it. Downloads go on
+        // meanwhile.
+        let mut failures = 0;
         loop {
-            // Only a reminder: nothing is downloaded or installed here.
-            if app_checked.is_none_or(|t| t.elapsed() >= USUAL) {
-                app_checked = Some(Instant::now());
-                match updates::newer_build() {
-                    Ok(Some(build)) => {
-                        let _ = weak.upgrade_in_event_loop(move |ui| {
-                            // Not again for a version already offered (and perhaps
-                            // put off with "Later"), nor while one is installing.
-                            if build as i32 <= ui.get_update_build() || ui.get_update_done() {
-                                return;
-                            }
-                            ui.set_update_build(build as i32);
-                            ui.set_update_text(format!("A newer version of the app is available (version {build}).").into());
-                            ui.set_update_button(
-                                if updates::can_self_install() { "Update now" } else { "Open download page" }.into(),
-                            );
-                        });
+            look_for_app_update();
+            if let Some(soon) = next.take() {
+                wait_for_upkeep(&shared, soon);
+            }
+            let mut sooner = |t: Duration| next = Some(next.map_or(t, |n: Duration| n.min(t)));
+
+            if tools::ytdlp_check_due() && !tools::ytdlp_staged() {
+                match tools::fetch_ytdlp(&log) {
+                    Ok(()) => failures = 0,
+                    Err(e) => {
+                        log(format!("yt-dlp wasn't updated: {e}"));
+                        failures += 1;
+                        // (at least half an hour: there is one to work with)
+                        sooner(try_again_in(failures, false).max(Duration::from_secs(1800)));
                     }
-                    Ok(None) => {}
-                    Err(e) => log(format!("Couldn't check for a newer app version: {e}")),
                 }
             }
-
-            let mut next = USUAL;
-            if std::mem::take(&mut just_set_up) {
-                next = if ffmpeg_missing() { Duration::from_secs(60) } else { Duration::from_secs(20) };
-                wait_for_upkeep(&shared, next);
-                continue;
-            }
-            if tools::ytdlp_check_due() {
+            if tools::ytdlp_staged() {
                 // Its files can't be replaced while it runs: hold new downloads
-                // back, unless some are going already.
+                // back for that moment, or wait until those going now are done.
                 *shared.setup_done.0.lock().unwrap() = false;
                 if shared.active.lock().unwrap().is_empty() && shared.running.lock().unwrap().is_empty() {
-                    if let Err(e) = tools::ensure_ytdlp(&log) {
-                        log(format!("yt-dlp setup error: {e}"));
+                    if let Err(e) = tools::place_ytdlp(&log) {
+                        log(format!("The new yt-dlp couldn't be put in place yet: {e}"));
+                        sooner(Duration::from_secs(1800));
                     }
                     tell_version();
                 } else {
-                    next = Duration::from_secs(60);
+                    sooner(Duration::from_secs(30));
                 }
                 let_downloads_go();
             }
-            if ffmpeg_missing() {
-                get_ffmpeg();
-                tell_ffmpeg();
-                if ffmpeg_missing() {
-                    next = Duration::from_secs(120);
+
+            if tools::find_ffmpeg().is_none() {
+                if let Some(t) = see_to_ffmpeg() {
+                    sooner(t);
                 }
+                tell_ffmpeg();
             } else if tools::ffmpeg_refresh_due() {
                 log("ffmpeg is over 30 days old — refreshing…".into());
                 if let Err(e) = tools::install_ffmpeg(&log) {
                     log(format!("ffmpeg wasn't refreshed ({e}); keeping the old one."));
                 }
             }
-            wait_for_upkeep(&shared, next);
+            if next.is_none() {
+                wait_for_upkeep(&shared, USUAL);
+            }
         }
     });
 }
@@ -2055,8 +2185,8 @@ fn main() -> Result<(), slint::PlatformError> {
     // One copy at a time: a second one passes its link on and ends here.
     let first_argument = std::env::args().nth(1).unwrap_or_default();
     let given_link = extract_url(&first_argument).unwrap_or_default();
-    let patience = if first_argument == updates::RELAUNCHED { 15 } else { 0 };
-    let Some(_only) = instance::claim(&given_link, Duration::from_secs(patience)) else { return Ok(()) };
+    let relaunched = first_argument == updates::RELAUNCHED;
+    let Some(_only) = instance::claim(&given_link, relaunched) else { return Ok(()) };
 
     // Off the start-up path: the window shouldn't wait for it.
     #[cfg(windows)]
@@ -2313,20 +2443,23 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak();
         let shared = shared.clone();
         let next_id = next_id.clone();
-        Rc::new(move |req: Request| -> bool {
-            let Some(ui) = weak.upgrade() else { return false };
+        Rc::new(move |req: Request| -> Option<i32> {
+            let ui = weak.upgrade()?;
             if shared.is_active(&req) {
                 flash_status(&ui, "That one is already downloading.", true);
-                return false;
+                return None;
             }
             let id = {
                 let mut n = next_id.borrow_mut();
                 *n += 1;
                 *n
             };
-            let key = request_key(&req.url, &req);
-            shared.taken.lock().unwrap().insert(key.clone());
-            shared.keys.lock().unwrap().insert(id, key);
+            let mut keys = vec![request_key(&req.url, &req)];
+            if req.instead_of_premium {
+                keys.push(request_key(&req.url, &Request { premium: true, ..req.clone() }));
+            }
+            shared.taken.lock().unwrap().extend(keys.iter().cloned());
+            shared.keys.lock().unwrap().insert(id, keys);
             shared.active.lock().unwrap().insert(id, req.clone());
             shared.turns.0.lock().unwrap().waiting.insert(id);
             with_jobs(&ui, |jobs| {
@@ -2338,7 +2471,7 @@ fn main() -> Result<(), slint::PlatformError> {
             save_soon(&ui, &shared);
             let (weak, shared) = (weak.clone(), shared.clone());
             std::thread::spawn(move || run_job(weak, shared, id, req));
-            true
+            Some(id)
         })
     };
 
@@ -2368,6 +2501,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 audio_quality: q.3.to_string(),
                 premium: q.4,
                 premium_name: false,
+                instead_of_premium: false,
                 playlist: false,
                 browser: None,
                 auto_sign_in: ui.get_browser_index() == 0,
@@ -2381,7 +2515,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let mut req = request(url);
                     // A playlist link among them is downloaded whole, into its own folder.
                     req.playlist = url_is_playlist_only(url);
-                    started += start_job(req) as usize;
+                    started += start_job(req).is_some() as usize;
                 }
                 let mut status = format!("Started {started} downloads.");
                 if !channels.is_empty() {
@@ -2438,11 +2572,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let pressed_again = {
         let last: Cell<Option<Instant>> = Cell::new(None);
         Rc::new(move || {
-            let again = last.get().is_some_and(|t| t.elapsed() < Duration::from_millis(700));
-            if !again {
-                last.set(Some(Instant::now()));
-            }
-            again
+            last.replace(Some(Instant::now())).is_some_and(|t| t.elapsed() < Duration::from_millis(700))
         })
     };
 
@@ -2460,13 +2590,18 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     });
-    // Whether anything was copied since the last time it was asked.
+    // Whether anything was copied since the last time it was asked. Says yes a
+    // few times over: another program may be using the clipboard at that moment,
+    // and then nothing can be read from it.
     #[cfg(windows)]
     ui.on_clipboard_moved({
-        let last: Cell<Option<u32>> = Cell::new(None);
+        let (last, more) = (Cell::new(None), Cell::new(0));
         move || {
             let now = Some(win::clipboard_number());
-            last.replace(now) != now
+            if last.replace(now) != now {
+                more.set(3);
+            }
+            more.replace(more.get().max(1) - 1) > 0
         }
     });
     #[cfg(not(windows))]
@@ -2632,13 +2767,18 @@ fn main() -> Result<(), slint::PlatformError> {
                 flash_status(&ui, "That one is already downloading.", true);
                 return;
             }
-            shared.failed_requests.lock().unwrap().remove(&id);
-            // (what it left unfinished stays: the new try goes on from there)
-            shared.targets.lock().unwrap().remove(&id);
+            let before = shared.failed_requests.lock().unwrap().remove(&id);
+            if before.is_some_and(|b| b.out_dir != req.out_dir) {
+                discard_unfinished(&shared, id); // (nothing to go on with in another folder)
+            }
+            let unfinished = shared.targets.lock().unwrap().remove(&id);
             shared.files.lock().unwrap().remove(&id);
             remove_row(&ui, id);
             drop_thumbnail(&shared, id);
-            start_job(req);
+            // The new try goes on from what is there, and answers for it.
+            if let (Some(new), Some(unfinished)) = (start_job(req), unfinished) {
+                shared.targets.lock().unwrap().entry(new).or_insert(unfinished);
+            }
         })
     };
 
@@ -2672,10 +2812,9 @@ fn main() -> Result<(), slint::PlatformError> {
                         // Turn Sign in on and try for Premium again.
                         sign_in_on(&ui);
                     } else {
-                        // Best regular quality instead. That settles the video for
-                        // Premium too: don't offer it again.
-                        shared.taken.lock().unwrap().insert(request_key(&req.url, &req));
+                        // Best regular quality instead.
                         req.premium = false;
+                        req.instead_of_premium = true;
                     }
                     start_again(id, req);
                 }
@@ -2694,9 +2833,16 @@ fn main() -> Result<(), slint::PlatformError> {
                             }
                         }
                     });
+                    for &id in &gone {
+                        let files = shared.files.lock().unwrap().get(&id).cloned().unwrap_or_default();
+                        if !files.iter().any(|f| f.exists()) {
+                            shared.offer_again(id); // (deleted by hand, so it may be wanted again)
+                        }
+                    }
                     forget_jobs(&shared, gone);
                     save_soon(&ui, &shared);
                     refresh_summary(&ui);
+                    refresh_offer(&ui, &shared);
                 }
                 Some(Pending::Uninstall) if choice == 1 => {
                     // Done once the window is gone and everything has stopped.
@@ -2725,9 +2871,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     if deleted > 0 {
                         // Gone, so it may be wanted again.
-                        if let Some(key) = shared.keys.lock().unwrap().remove(&id) {
-                            shared.taken.lock().unwrap().remove(&key);
-                        }
+                        shared.offer_again(id);
                     }
                     remove_row(&ui, id);
                     forget_jobs(&shared, vec![id]);
@@ -2788,8 +2932,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_dialog_visible(true);
             }
             if removed {
+                shared.offer_again(id);
                 forget_jobs(&shared, vec![id]);
                 save_soon(&ui, &shared);
+                refresh_offer(&ui, &shared);
             }
             refresh_summary(&ui);
         }
@@ -3335,8 +3481,11 @@ fn main() -> Result<(), slint::PlatformError> {
     start_setup(ui.as_weak(), shared.clone());
 
     // A link passed on the command line starts downloading straight away.
+    // (once the window is there: a question about it may have to move the window)
     if !given_link.is_empty() {
-        queue_links(vec![given_link]);
+        slint::Timer::single_shot(Duration::from_millis(100), move || {
+            queue_links(vec![given_link]);
+        });
     }
 
     // macOS ends the app without coming back here when Cmd+Q is pressed.
@@ -3376,6 +3525,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
+        }
+        let unfinished: Vec<i32> = shared.targets.lock().unwrap().keys().copied().collect();
+        for id in unfinished {
+            discard_unfinished(&shared, id);
         }
         uninstall::run();
     }
@@ -3478,7 +3631,7 @@ mod tests {
     #[test]
     fn only_unfinished_parts_are_cleared_up() {
         use super::is_leftover;
-        for part in [".mp4.part", ".f137.mp4.part", ".f137.mp4", ".f251.webm", ".f140.m4a.part-Frag12", ".f140.m4a.part-Frag12.part", ".mp4.ytdl", ".temp.mp4", ".f303-drc.webm"] {
+        for part in [".mp4.part", ".f137.mp4.part", ".f137.mp4", ".f251.webm", ".f140.m4a.part-Frag12", ".f140.m4a.part-Frag12.part", ".mp4.ytdl", ".temp.mp4", ".f303-drc.webm", ".fvideo=2500000.mp4", ".faudio=128000.m4a.part"] {
             assert!(is_leftover(part), "{part}");
         }
         for finished in [".mp4", ".webm", ".m4a", " 1080p.mp4", " (2).mp4.part", ".srt", ".info.json", ""] {
@@ -3516,6 +3669,7 @@ mod tests {
             audio_quality: audio_quality.into(),
             premium: false,
             premium_name: false,
+            instead_of_premium: false,
             playlist: false,
             browser: None,
             auto_sign_in: false,
@@ -3527,8 +3681,8 @@ mod tests {
         assert_eq!(quality_suffix(&request("", "")), "%(short_side,height& {}p|)s");
         assert_eq!(quality_suffix(&request("mp3", "320K")), " 320k");
         assert_eq!(quality_suffix(&request("mp3", "128K")), " 128k");
-        assert_eq!(quality_suffix(&request("m4a", "")), "");
-        assert_eq!(quality_suffix(&request("best", "")), "");
+        assert_eq!(quality_suffix(&request("m4a", "")), " audio");
+        assert_eq!(quality_suffix(&request("best", "")), " best audio");
         // Premium and regular 1080p of the same video must not share a file name.
         let mut premium = request("", "");
         premium.premium = true;

@@ -294,6 +294,7 @@ mod imp {
 mod imp {
     use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::mem::ManuallyDrop;
 
     use super::{covered_share, Bounds, NoAddress, MOST_COVERED};
     use uiautomation::patterns::UIValuePattern;
@@ -411,19 +412,47 @@ mod imp {
     }
 
     thread_local! {
-        static READER: RefCell<Option<Reader>> = const { RefCell::new(None) };
+        /// The one the light goes by, kept for as long as the app runs. Never
+        /// let go of: done while its thread is ending, that can hang.
+        static READER: RefCell<Option<ManuallyDrop<Reader>>> = const { RefCell::new(None) };
     }
 
-    /// Gives `use_it` this thread's connection to Windows' UI Automation.
-    fn with_reader<T>(use_it: impl FnOnce(&mut Reader) -> Option<T>) -> Option<T> {
-        READER.with_borrow_mut(|slot| {
-            if slot.is_none() {
-                let automation = UIAutomation::new().ok()?;
-                let walker = automation.get_control_view_walker().ok()?;
-                *slot = Some(Reader { automation, walker, known: None });
+    impl Reader {
+        /// A connection to Windows' UI Automation.
+        fn new() -> Option<Reader> {
+            let automation = UIAutomation::new().ok()?;
+            let walker = automation.get_control_view_walker().ok()?;
+            Some(Reader { automation, walker, known: None })
+        }
+
+        fn find(&self, hwnd: isize, skip_page: bool, max_nodes: usize) -> Option<Found> {
+            let root = self.automation.element_from_handle(Handle::from(hwnd)).ok()?;
+            find_address(&self.walker, &root, skip_page, max_nodes)
+        }
+
+        /// The address in the address bar of the frontmost browser that can be
+        /// seen. Never looks inside the page: a link in some text box there is
+        /// not the page's own address.
+        fn front(&mut self) -> Option<String> {
+            for hwnd in seen_browsers() {
+                if let Some((_, bar)) = self.known.as_ref().filter(|k| k.0 == hwnd) {
+                    // Whatever it holds now is the answer: a new, empty tab has
+                    // no address, and that is no reason to search again.
+                    match value_of(bar) {
+                        Ok(value) if looks_like_url(&value) => return Some(value),
+                        Ok(_) => continue,
+                        Err(_) => self.known = None,
+                    }
+                }
+                if let Some(found) = self.find(hwnd, true, 3000) {
+                    if found.named {
+                        self.known = Some((hwnd, found.bar));
+                    }
+                    return Some(found.address);
+                }
             }
-            use_it(slot.as_mut()?)
-        })
+            None
+        }
     }
 
     /// A program's window that is on screen: with a title, not this app's own,
@@ -496,51 +525,36 @@ mod imp {
         (!seen.is_empty()).then(|| seen.join("\n"))
     }
 
-    /// The address in the address bar of the frontmost one. Never looks inside
-    /// the page: a link in some text box there is not the page's own address.
+    /// The page the Grab button's light goes by.
     pub fn grab_front() -> Option<String> {
-        with_reader(|r| {
-            seen_browsers().into_iter().find_map(|hwnd| {
-                if let Some((_, bar)) = r.known.as_ref().filter(|k| k.0 == hwnd) {
-                    // Whatever it holds now is the answer: a new, empty tab has
-                    // no address, and that is no reason to search again.
-                    if let Ok(value) = value_of(bar) {
-                        return Some(value).filter(|v| looks_like_url(v));
-                    }
-                    r.known = None;
-                }
-                let root = r.automation.element_from_handle(Handle::from(hwnd)).ok()?;
-                let found = find_address(&r.walker, &root, true, 3000)?;
-                if found.named {
-                    r.known = Some((hwnd, found.bar));
-                }
-                Some(found.address)
-            })
+        READER.with_borrow_mut(|slot| {
+            if slot.is_none() {
+                *slot = Some(ManuallyDrop::new(Reader::new()?));
+            }
+            slot.as_mut()?.front()
         })
     }
 
     /// The page the light goes by, if a browser can be seen; otherwise the
     /// frontmost browser window there is, however well hidden.
     pub fn grab() -> Result<String, NoAddress> {
-        if let Some(address) = grab_front() {
+        let mut reader = Reader::new().ok_or(NoAddress::NotFound)?;
+        if let Some(address) = reader.front() {
             return Ok(address);
         }
-        with_reader(|r| {
-            let mut hwnd = unsafe { GetTopWindow(0) };
-            while hwnd != 0 {
-                if on_screen(hwnd) && BROWSER_CLASSES.contains(&class_name(hwnd).as_str()) {
-                    if let Ok(root) = r.automation.element_from_handle(Handle::from(hwnd)) {
-                        let found = find_address(&r.walker, &root, true, 3000)
-                            .or_else(|| find_address(&r.walker, &root, false, 8000));
-                        if let Some(found) = found {
-                            return Some(found.address);
-                        }
-                    }
-                }
-                hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
+        let mut windows = Vec::new();
+        let mut hwnd = unsafe { GetTopWindow(0) };
+        while hwnd != 0 {
+            if on_screen(hwnd) && BROWSER_CLASSES.contains(&class_name(hwnd).as_str()) {
+                windows.push(hwnd);
             }
-            None
-        })
-        .ok_or(NoAddress::NotFound)
+            hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
+        }
+        // Address bars first, in all of them: many other programs are built like
+        // a browser, and hold text that looks like an address inside.
+        let bars = windows.iter().find_map(|&w| reader.find(w, true, 3000));
+        bars.or_else(|| windows.iter().find_map(|&w| reader.find(w, false, 8000)))
+            .map(|found| found.address)
+            .ok_or(NoAddress::NotFound)
     }
 }

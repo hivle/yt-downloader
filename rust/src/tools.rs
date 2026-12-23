@@ -9,6 +9,19 @@ use crate::store::rename_patiently;
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// The other side couldn't be reached at all, as opposed to a download that broke
+/// off or a file that couldn't be put in place: trying again soon costs nothing.
+#[derive(Debug)]
+pub struct Unreachable(String);
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unreachable {}
+
 const EXE: &str = if cfg!(windows) { ".exe" } else { "" };
 
 pub fn app_dir() -> PathBuf {
@@ -135,7 +148,7 @@ pub(crate) fn download(url: &str, dest: &Path) -> Res<()> {
         "yt-dlp"
     };
     let result = (|| -> Res<()> {
-        let resp = agent(true).get(url).call()?;
+        let resp = agent(true).get(url).call().map_err(|e| Unreachable(e.to_string()))?;
         let total = resp.header("content-length").and_then(|v| v.parse::<u64>().ok());
         let mut reader = resp.into_reader();
         let mut file = File::create(dest)?;
@@ -214,47 +227,66 @@ fn unzip(zip_path: &Path, dest: &Path) -> Res<()> {
     Ok(())
 }
 
-fn install_ytdlp(asset: &str, tag: Option<&str>) -> Res<()> {
+const YTDLP_NAMES: [&str; 5] = ["yt-dlp.exe", "yt-dlp_linux", "yt-dlp_linux_aarch64", "yt-dlp_macos", "yt-dlp"];
+
+/// Where a new yt-dlp waits, complete, until it can take the old one's place.
+fn ytdlp_staging() -> PathBuf {
+    app_dir().join("yt-dlp.new")
+}
+
+/// Downloads and unpacks yt-dlp, beside the one in use.
+fn stage_ytdlp(asset: &str, tag: Option<&str>) -> Res<()> {
     let url = match tag {
         Some(t) => format!("https://github.com/yt-dlp/yt-dlp/releases/download/{t}/{asset}"),
         None => format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}"),
     };
-    let base = app_dir();
-    let zip_path = base.join("yt-dlp-download.zip");
-    let staging = base.join("yt-dlp.new");
-    let old = base.join("yt-dlp.old");
-    let target = ytdlp_dir();
-
+    let zip_path = app_dir().join("yt-dlp-download.zip");
+    let staging = ytdlp_staging();
     let result = (|| -> Res<()> {
-        download(&url, &zip_path)?;
         let _ = fs::remove_dir_all(&staging);
+        download(&url, &zip_path)?;
         unzip(&zip_path, &staging)?;
-        let exe = ["yt-dlp.exe", "yt-dlp_linux", "yt-dlp_linux_aarch64", "yt-dlp_macos", "yt-dlp"]
+        let exe = YTDLP_NAMES
             .iter()
             .map(|n| staging.join(n))
             .find(|p| p.is_file())
             .ok_or("yt-dlp program missing from the release zip")?;
         make_executable(&exe);
+        // (written last: with it, the copy is complete)
         fs::write(staging.join("VERSION.txt"), tag.unwrap_or("unknown"))?;
-
-        // Swap folders by renaming, and put the old copy back if the swap fails.
-        let _ = fs::remove_dir_all(&old);
-        if target.exists() {
-            rename_patiently(&target, &old)?;
-        }
-        if let Err(e) = rename_patiently(&staging, &target) {
-            if old.exists() && !target.exists() {
-                let _ = fs::rename(&old, &target);
-            }
-            return Err(e.into());
-        }
         Ok(())
     })();
-
     let _ = fs::remove_file(&zip_path);
-    let _ = fs::remove_dir_all(&staging);
-    let _ = fs::remove_dir_all(&old);
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
     result
+}
+
+/// Whether a new yt-dlp is waiting for `place_ytdlp`.
+pub fn ytdlp_staged() -> bool {
+    ytdlp_staging().join("VERSION.txt").is_file()
+}
+
+/// Puts the new yt-dlp in place by renaming folders, and the old one back if
+/// that fails. Nothing may be running from the old one. Quick.
+pub fn place_ytdlp(log: &dyn Fn(String)) -> Res<()> {
+    let old = app_dir().join("yt-dlp.old");
+    let (staging, target) = (ytdlp_staging(), ytdlp_dir());
+    let _ = fs::remove_dir_all(&old);
+    if target.exists() {
+        rename_patiently(&target, &old)?;
+    }
+    if let Err(e) = rename_patiently(&staging, &target) {
+        if old.exists() && !target.exists() {
+            let _ = fs::rename(&old, &target);
+        }
+        return Err(e.into());
+    }
+    let _ = fs::remove_dir_all(&old);
+    let _ = fs::write(stamp_file(), "checked");
+    log(format!("yt-dlp {} installed.", ytdlp_version().unwrap_or_default()));
+    Ok(())
 }
 
 /// Whether a ready-made yt-dlp exists for this kind of computer at all.
@@ -277,51 +309,29 @@ pub fn recheck_ytdlp(broken: bool) {
     }
 }
 
-pub fn ensure_ytdlp(log: &dyn Fn(String)) -> Res<()> {
+/// Looks for a newer yt-dlp, or for one at all, and gets it ready to be put in
+/// place (see `ytdlp_staged`). Doesn't touch the one in use.
+pub fn fetch_ytdlp(log: &dyn Fn(String)) -> Res<()> {
     fs::create_dir_all(app_dir())?;
     let current = ytdlp_path().map(|_| ytdlp_version().unwrap_or_else(|| "unknown".into()));
-
-    if let Some(cur) = &current {
-        if younger_than(&stamp_file(), Duration::from_secs(24 * 3600)) {
-            log(format!("yt-dlp {cur} (already checked for updates today)."));
-            return Ok(());
-        }
-    }
-
     let asset = ytdlp_asset().ok_or("yt-dlp has no ready-made build for this kind of computer")?;
-    let latest = match latest_ytdlp_tag(asset) {
-        Ok(t) => Some(t),
-        Err(e) => {
-            log(format!("Update check failed: {e}"));
-            None
+    let latest = latest_ytdlp_tag(asset);
+    match (&current, latest) {
+        (Some(cur), Ok(new)) if *cur == new => {
+            log(format!("yt-dlp {cur} is up to date."));
+            let _ = fs::write(stamp_file(), "checked");
+            Ok(())
         }
-    };
-
-    // Done for today only if this copy is now known to be the newest.
-    let mut settled = latest.is_some();
-    match (&current, &latest) {
-        (None, _) => {
-            log("Downloading yt-dlp…".into());
-            install_ytdlp(asset, latest.as_deref())?;
-            log("yt-dlp installed.".into());
-        }
-        (Some(cur), Some(new)) if cur != new => {
+        (Some(cur), Ok(new)) => {
             log(format!("Updating yt-dlp {cur} → {new}…"));
-            match install_ytdlp(asset, Some(new)) {
-                Ok(()) => log(format!("yt-dlp {new} installed.")),
-                Err(e) => {
-                    settled = false;
-                    log(format!("yt-dlp update failed ({e}); keeping {cur}."));
-                }
-            }
+            stage_ytdlp(asset, Some(&new))
         }
-        (Some(cur), _) => log(format!("yt-dlp {cur} is up to date.")),
+        (Some(_), Err(e)) => Err(Unreachable(format!("the update check failed: {e}")).into()),
+        (None, latest) => {
+            log("Downloading yt-dlp…".into());
+            stage_ytdlp(asset, latest.ok().as_deref())
+        }
     }
-
-    if settled {
-        let _ = fs::write(stamp_file(), "checked");
-    }
-    Ok(())
 }
 
 fn local_deno() -> PathBuf {

@@ -463,7 +463,6 @@ component QualityChip inherits Rectangle {
                         // Opened again right away, now with the other list.
                         clicked => {
                             root.toggle-expand();
-                            menu.close();
                             menu.show();
                         }
                     }
@@ -571,7 +570,10 @@ export component AppWindow inherits Window {
     // Mini mode: a small always-on-top strip.
     in property <bool> mini;
     // The thing a label was pointing at may be gone after these.
-    changed mini => { Tip.text = ""; }
+    changed mini => {
+        Tip.text = "";
+        keyboard.focus();   // (what had it may be gone)
+    }
     changed dialog-visible => {
         Tip.text = "";
         if (!root.dialog-visible) {
