@@ -40,7 +40,6 @@ const FILE_PREFIX: &str = "YTDL_FILE::";
 const THUMB_PREFIX: &str = "YTDL_THUMB::";
 const HEIGHT_PREFIX: &str = "YTDL_HEIGHT::";
 const FORMATS_PREFIX: &str = "YTDL_FORMATS::";
-const TARGET_PREFIX: &str = "YTDL_TARGET::";
 
 /// (label, video height or "" for best, audio format or "", MP3 bitrate or "",
 /// whether this is the higher-bitrate 1080p that YouTube gives Premium members).
@@ -400,8 +399,6 @@ struct Shared {
     /// Jobs running or waiting, so that they aren't lost when the app closes
     /// and the same download isn't started twice.
     active: Mutex<HashMap<i32, Request>>,
-    /// What each job is writing and hasn't finished.
-    targets: Mutex<HashMap<i32, Unfinished>>,
     /// Under which names (see `request_key`) each job was put in `taken`.
     keys: Mutex<HashMap<i32, Vec<String>>>,
     /// Set and signalled to have the upkeep of yt-dlp done now (see `start_setup`).
@@ -445,38 +442,6 @@ struct Shared {
     watch_browser: AtomicBool,
     /// Set while the window is hidden in the tray: no point checking then.
     window_hidden: AtomicBool,
-}
-
-/// A file that is being made, for clearing up if it never gets done.
-#[derive(Clone, Serialize, Deserialize)]
-struct Unfinished {
-    /// The file as it is downloaded. Its parts have names that begin like it.
-    target: PathBuf,
-    /// Files that weren't there before, so if they are now, this job made them:
-    /// the one above, and what it may be turned into (an MP3 is written under its
-    /// final name from the start, so half of one looks just like a whole one).
-    made: Vec<PathBuf>,
-}
-
-impl Unfinished {
-    fn new(target: PathBuf, audio: bool) -> Unfinished {
-        let mut made = vec![target.clone()];
-        if audio {
-            made.extend(["mp3", "m4a", "opus", "ogg", "aac", "flac", "wav"].map(|e| target.with_extension(e)));
-        }
-        made.retain(|p| !p.exists());
-        Unfinished { target, made }
-    }
-
-    /// Deletes half-converted files. What was downloaded so far stays, for the
-    /// next try to go on with.
-    fn drop_converted(&self) {
-        for file in self.made.iter().filter(|p| **p != self.target && p.exists()) {
-            if let Err(e) = std::fs::remove_file(file) {
-                log_line(&format!("Couldn't delete the unfinished {}: {e}", file.display()));
-            }
-        }
-    }
 }
 
 impl Shared {
@@ -708,9 +673,6 @@ struct HistoryEntry {
     retry: Option<Request>,
     #[serde(default)]
     cancelled: bool,
-    /// What an unfinished download was writing.
-    #[serde(default)]
-    unfinished: Option<Unfinished>,
 }
 
 const HISTORY_LIMIT: usize = 200;
@@ -747,7 +709,6 @@ fn save_history(ui: &AppWindow, shared: &Shared) {
     let thumbs = shared.thumbs.lock().unwrap();
     let failed = shared.failed_requests.lock().unwrap();
     let active = shared.active.lock().unwrap();
-    let targets = shared.targets.lock().unwrap();
     let mut entries: Vec<HistoryEntry> = Vec::new();
     with_jobs(ui, |jobs| {
         entries = jobs
@@ -762,7 +723,6 @@ fn save_history(ui: &AppWindow, shared: &Shared) {
                 detail: j.detail.to_string(),
                 retry: if j.active { active.get(&j.id) } else { failed.get(&j.id) }.cloned(),
                 cancelled: j.cancelled,
-                unfinished: targets.get(&j.id).cloned(),
             })
             .collect();
     });
@@ -815,10 +775,6 @@ fn load_history(ui: &AppWindow, shared: &Shared) -> i32 {
             shared.files.lock().unwrap().insert(id, entry.files);
             if let Some(req) = entry.retry {
                 shared.failed_requests.lock().unwrap().insert(id, req);
-            }
-            if let Some(unfinished) = entry.unfinished {
-                unfinished.drop_converted();
-                shared.targets.lock().unwrap().insert(id, unfinished);
             }
         }
     });
@@ -910,21 +866,18 @@ fn refresh_grab_light(ui: &AppWindow, shared: &Shared) {
 }
 
 /// Drops everything kept about jobs whose rows are gone, and deletes what the
-/// unfinished ones among them left in the save folder.
+/// unfinished ones among them had so far.
 fn forget_jobs(shared: &Arc<Shared>, ids: Vec<i32>) {
+    let mut unfinished: Vec<Request> = Vec::new();
     for &id in &ids {
         shared.files.lock().unwrap().remove(&id);
-        shared.failed_requests.lock().unwrap().remove(&id);
+        unfinished.extend(shared.failed_requests.lock().unwrap().remove(&id));
         shared.keys.lock().unwrap().remove(&id);
         drop_thumbnail(shared, id);
     }
     let shared = shared.clone();
-    // Reading a folder can take a while, on a network drive for instance.
-    std::thread::spawn(move || {
-        for id in ids {
-            discard_unfinished(&shared, id);
-        }
-    });
+    // Deleting can take a while, on a network drive for instance.
+    std::thread::spawn(move || unfinished.iter().for_each(|req| close_workshop(&shared, req)));
 }
 
 /// Forgets a row's picture, in memory and on disk.
@@ -934,36 +887,86 @@ fn drop_thumbnail(shared: &Shared, id: i32) {
     }
 }
 
-/// Deletes what an unfinished download left in the save folder: the parts it was
-/// made of, never a file that was there before or was finished.
-fn discard_unfinished(shared: &Shared, id: i32) {
-    let Some(unfinished) = shared.targets.lock().unwrap().remove(&id) else { return };
-    let target = &unfinished.target;
-    // Another download may be writing the same file.
-    if shared.targets.lock().unwrap().values().any(|u| u.target.with_extension("") == target.with_extension("")) {
-        return;
+/// Folder inside the save folder for downloads that aren't complete.
+const UNFINISHED: &str = ".ytd-unfinished";
+
+/// Where a download is put together: a folder of its own, from which yt-dlp
+/// moves each file to its place only when it is complete. So whatever lies in
+/// the save folder itself is finished, and whatever lies here may be deleted.
+/// The same request always gets the same folder, and goes on where it stopped.
+fn workshop(req: &Request) -> PathBuf {
+    // (FNV-1a: this has to give the same name in every version of the app)
+    let name = format!("{}|{}", request_key(&req.url, req), req.playlist);
+    let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    Path::new(&req.out_dir).join(UNFINISHED).join(format!("{:012x}", hash >> 16))
+}
+
+/// Gets a download's folder ready.
+fn open_workshop(req: &Request) -> std::io::Result<()> {
+    let own = workshop(req);
+    std::fs::create_dir_all(&own)?;
+    #[cfg(windows)]
+    win::hide_file(own.parent().unwrap_or(&own));
+    if !req.audio.is_empty() {
+        drop_half_converted(&own);
     }
-    unfinished.drop_converted();
-    let made_target = unfinished.made.contains(target);
-    let (Some(dir), Some(name)) = (target.parent(), target.file_stem().map(|n| n.to_string_lossy().into_owned())) else { return };
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let file = entry.file_name().to_string_lossy().into_owned();
-        if file.strip_prefix(&name).is_some_and(is_leftover) || (made_target && entry.path() == *target) {
-            if let Err(e) = std::fs::remove_file(entry.path()) {
-                log_line(&format!("Couldn't delete the unfinished {file}: {e}"));
+    Ok(())
+}
+
+/// Broken off while turning a download into an MP3, say, there are two files of
+/// the same name: the download, and after it the half-done MP3, which yt-dlp
+/// would take for a finished one. Keeps only the older of them.
+fn drop_half_converted(dir: &Path) {
+    let mut files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        match entry.metadata() {
+            Ok(m) if m.is_dir() => drop_half_converted(&path), // (a playlist's folder)
+            Ok(m) if !matches!(path.extension().and_then(|e| e.to_str()), Some("part" | "ytdl")) => {
+                files.push((path, m.modified().unwrap_or(std::time::UNIX_EPOCH)))
             }
+            _ => {}
+        }
+    }
+    files.sort_by_key(|f| f.1);
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for (path, _) in files {
+        if !seen.insert(path.with_extension("")) {
+            let _ = std::fs::remove_file(&path);
         }
     }
 }
 
-/// Whether what follows a video's name marks a file as an unfinished part:
-/// "….mp4.part", "….f137.mp4", "….f140.m4a.part-Frag12", "….temp.mp4", "….mp4.ytdl".
-fn is_leftover(rest: &str) -> bool {
-    static LEFTOVER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?:(?:\.f[\w=.-]+?)?\.\w{2,5}\.(?:part|ytdl)(?:-Frag\d+)?(?:\.part)?|\.f[\w=.-]+?\.\w{2,5}|\.temp\.\w{2,5})$").unwrap()
-    });
-    LEFTOVER.is_match(rest)
+/// Deletes a download's folder with everything unfinished in it, unless another
+/// row still has a use for it.
+fn close_workshop(shared: &Shared, req: &Request) {
+    let own = workshop(req);
+    let wanted = |rows: &Mutex<HashMap<i32, Request>>| rows.lock().unwrap().values().any(|r| workshop(r) == own);
+    if wanted(&shared.active) || wanted(&shared.failed_requests) {
+        return;
+    }
+    if own.exists() {
+        if let Err(e) = std::fs::remove_dir_all(&own) {
+            log_line(&format!("Couldn't delete the unfinished files in {}: {e}", own.display()));
+        }
+    }
+    // (goes only when it is empty)
+    let _ = own.parent().map(std::fs::remove_dir);
+}
+
+/// Deletes folders of unfinished downloads that no row knows about any more. Not
+/// recent ones: the save folder may be shared with another computer.
+fn sweep_workshops(shared: &Shared, save_dir: &str) {
+    const OLD: Duration = Duration::from_secs(14 * 24 * 3600);
+    let wanted: HashSet<PathBuf> = shared.failed_requests.lock().unwrap().values().map(workshop).collect();
+    let all = Path::new(save_dir).join(UNFINISHED);
+    for entry in std::fs::read_dir(&all).into_iter().flatten().flatten() {
+        let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > OLD);
+        if old && !wanted.contains(&entry.path()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(&all);
 }
 
 /// Opens the folder holding `file` with the file selected where the system can do that.
@@ -1249,7 +1252,6 @@ fn premium_offered(shared: &Shared, id: i32, req: &Request, browser: &str) -> bo
 }
 
 fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
-    let out = PathBuf::from(&req.out_dir);
     let suffix = quality_suffix(req);
     // File names have a limit: in bytes on Linux, where a Chinese or Japanese
     // character takes three of them, and in characters elsewhere.
@@ -1259,9 +1261,9 @@ fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
         ("%(title).180s", "%(playlist_title|).180s")
     };
     let template = if req.playlist {
-        out.join(folder).join(format!("%(playlist_index)03d - {title} [%(id)s]{suffix}.%(ext)s"))
+        format!("{folder}/%(playlist_index)03d - {title} [%(id)s]{suffix}.%(ext)s")
     } else {
-        out.join(format!("{title} [%(id)s]{suffix}.%(ext)s"))
+        format!("{title} [%(id)s]{suffix}.%(ext)s")
     };
 
     let format = if req.audio == "m4a" {
@@ -1301,11 +1303,9 @@ fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
         "before_dl:YTDL_THUMB::%(thumbnail|)s",
         "--print",
         "before_dl:YTDL_HEIGHT::%(short_side,height|)s",
-        // Which files it is made of ("137+140"), and where it is being written.
+        // Which files it is made of ("137+140").
         "--print",
         "before_dl:YTDL_FORMATS::%(format_id)s",
-        "--print",
-        "before_dl:YTDL_TARGET::%(filename)s",
         "--parse-metadata",
         SHORT_SIDE,
     ]
@@ -1316,7 +1316,11 @@ fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
     args.push("-f".into());
     args.push(format);
     args.push("-o".into());
-    args.push(template.to_string_lossy().into_owned());
+    args.push(template);
+    args.push("-P".into());
+    args.push(format!("home:{}", req.out_dir));
+    args.push("-P".into());
+    args.push(format!("temp:{}", workshop(req).display()));
     args.push(if req.playlist { "--yes-playlist" } else { "--no-playlist" }.into());
 
     match req.audio.as_str() {
@@ -1414,6 +1418,8 @@ fn friendly_error(raw: &str) -> String {
         "This video isn't available in your country".into()
     } else if has(&["timed out", "name resolution", "getaddrinfo", "connection refused", "network is unreachable", "connection reset", "failed to resolve"]) {
         "No connection: check your internet, then retry".into()
+    } else if has(&["more expected", "incompleteread", "remote end closed", "eof occurred"]) {
+        "The connection was lost on the way: retry to go on".into()
     } else if has(&["http error 429", "too many requests"]) {
         "The site is limiting downloads right now. Try again later".into()
     } else if has(&["http error 403"]) {
@@ -1505,7 +1511,6 @@ fn run_job(weak: Weak<AppWindow>, shared: Arc<Shared>, id: i32, req: Request) {
     }
     shared.running.lock().unwrap().remove(&id);
     shared.cancelled.lock().unwrap().remove(&id);
-    shared.active.lock().unwrap().remove(&id);
     let ask_sign_in = shared.needs_sign_in.lock().unwrap().contains_key(&id);
     let ask_premium = shared.premium_blocked.lock().unwrap().contains_key(&id);
     let files = shared.files.lock().unwrap().get(&id).cloned().unwrap_or_default();
@@ -1524,13 +1529,14 @@ fn run_job(weak: Weak<AppWindow>, shared: Arc<Shared>, id: i32, req: Request) {
         let again = Request { browser: None, premium_name: false, ..req.clone() };
         shared.failed_requests.lock().unwrap().insert(id, again);
     }
-    if cancelled {
-        discard_unfinished(&shared, id);
-    } else if whole {
-        shared.targets.lock().unwrap().remove(&id);
-    } else if let Some(unfinished) = shared.targets.lock().unwrap().get(&id) {
-        // The rest stays: trying again goes on where it stopped.
-        unfinished.drop_converted();
+    shared.active.lock().unwrap().remove(&id);
+    if whole {
+        close_workshop(&shared, &req);
+    } else if cancelled {
+        // (kept after a failure: trying again goes on where it stopped)
+        let again = shared.failed_requests.lock().unwrap().remove(&id);
+        close_workshop(&shared, &req);
+        shared.failed_requests.lock().unwrap().extend(again.map(|r| (id, r)));
     }
     let done = done_text(&req, height.as_deref(), &files, note, missing);
     update_job(&weak, id, move |job| {
@@ -1637,7 +1643,7 @@ fn run_job_inner(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Re
         let plain = friendly_error(error);
         let why = match () {
             _ if error_needs_sign_in(error) => " (sign-in needed)",
-            _ if plain.starts_with("No connection") => " (connection lost)",
+            _ if plain.starts_with("No connection") || plain.starts_with("The connection") => " (connection lost)",
             _ if plain.starts_with("The disk is full") => " (the disk is full)",
             _ => "",
         };
@@ -1766,6 +1772,9 @@ fn download(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request
     if let Err(e) = std::fs::create_dir_all(&req.out_dir) {
         return Outcome::Failed(format!("Can't create the save folder: {e}"));
     }
+    if let Err(e) = open_workshop(req) {
+        return Outcome::Failed(format!("Can't write in the save folder: {e}"));
+    }
     let ffmpeg = tools::find_ffmpeg();
     update_job(weak, id, |j| j.status = "Starting…".into());
 
@@ -1831,8 +1840,6 @@ fn download(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request
                 progress.formats(formats);
             } else if let Some(height) = line.strip_prefix(HEIGHT_PREFIX) {
                 shared.heights.lock().unwrap().insert(id, height.trim().to_string());
-            } else if let Some(target) = line.strip_prefix(TARGET_PREFIX) {
-                shared.targets.lock().unwrap().insert(id, Unfinished::new(target.into(), !req.audio.is_empty()));
             } else if let Some(url) = line.strip_prefix(THUMB_PREFIX) {
                 fetch_thumbnail(weak, shared, id, url.trim());
             } else if let Some(path) = line.strip_prefix(FILE_PREFIX) {
@@ -1840,9 +1847,11 @@ fn download(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request
                 let mut files = shared.files.lock().unwrap();
                 let files = files.entry(id).or_default();
                 saved = true;
-                shared.targets.lock().unwrap().remove(&id); // (that one is done)
                 if !path.is_empty() && !files.iter().any(|f| f.as_os_str() == path) {
                     files.push(path.into());
+                    // (a playlist can take hours: don't lose what it has saved)
+                    let shared = shared.clone();
+                    let _ = weak.upgrade_in_event_loop(move |ui| save_soon(&ui, &shared));
                 }
             } else if let Some(update) = progress.line(&line) {
                 update_job(weak, id, move |j| {
@@ -1942,18 +1951,39 @@ fn with_setup_progress(weak: &Weak<AppWindow>, work: impl FnOnce()) {
     let _ = teller.join();
 }
 
-/// How long to wait before trying something again that failed `times` in a row.
-/// When the other side just can't be reached, trying costs nothing; but what
-/// arrives and then can't be put in place would be downloaded over and over.
-fn try_again_in(times: u32, unreachable: bool) -> Duration {
-    let minutes = |m: u64| Duration::from_secs(m * 60);
-    match (times, unreachable) {
-        (0 | 1, _) => Duration::from_secs(20),
-        (_, true) => minutes(1),
-        (2, _) => minutes(1),
-        (3, _) => minutes(5),
-        (4, _) => minutes(30),
-        _ => minutes(180),
+/// Keeps count of how often something failed, to try it again soon at first and
+/// then less and less often.
+#[derive(Default)]
+struct Retries {
+    times: u32,
+    due: Option<Instant>,
+}
+
+impl Retries {
+    /// How soon depends on what trying costs. When the other side just can't be
+    /// reached it costs nothing; but what arrives and then can't be put in place
+    /// would be downloaded over and over.
+    fn failed(&mut self, error: &(dyn std::error::Error + 'static)) -> Duration {
+        let minutes = |m: u64| Duration::from_secs(m * 60);
+        let wait = match error.downcast_ref::<tools::NoLuck>() {
+            Some(tools::NoLuck::Unreachable(_)) => Duration::from_secs(if self.times == 0 { 20 } else { 45 }),
+            other => {
+                self.times += 1;
+                match (self.times, other.is_some()) {
+                    (1, _) => Duration::from_secs(20),
+                    (2, _) => minutes(1),
+                    (3, _) | (_, true) => minutes(5), // (true: it broke off on the way)
+                    (4, _) => minutes(30),
+                    _ => minutes(180),
+                }
+            }
+        };
+        self.due = Some(Instant::now() + wait);
+        wait
+    }
+
+    fn is_due(&self) -> bool {
+        self.due.is_none_or(|t| Instant::now() >= t)
     }
 }
 
@@ -2002,19 +2032,12 @@ fn start_setup(weak: Weak<AppWindow>, shared: Arc<Shared>) {
                 Err(e) => log(format!("Couldn't check for a newer app version: {e}")),
             }
         };
-        // Tries to get ffmpeg if it is missing, says so if it still is, and gives
-        // the time to try again.
-        let ffmpeg_failures = Cell::new(0);
-        let see_to_ffmpeg = || -> Option<Duration> {
-            let mut next = None;
-            if tools::find_ffmpeg().is_none() {
-                if let Err(e) = tools::ensure_ffmpeg(&log) {
-                    log(format!("ffmpeg setup error: {e}"));
-                    ffmpeg_failures.set(ffmpeg_failures.get() + 1);
-                    next = Some(try_again_in(ffmpeg_failures.get(), e.is::<tools::Unreachable>()));
-                }
+        let mut ffmpeg_tries = Retries::default();
+        let get_ffmpeg = |tries: &mut Retries| {
+            if let Err(e) = tools::ensure_ffmpeg(&log) {
+                log(format!("ffmpeg setup error: {e}"));
+                tries.failed(e.as_ref());
             }
-            next
         };
         let tell_ffmpeg = || {
             if tools::find_ffmpeg().is_none() {
@@ -2026,11 +2049,10 @@ fn start_setup(weak: Weak<AppWindow>, shared: Arc<Shared>) {
 
         tell_version();
         updates::cleanup_after_update();
-        let mut next: Option<Duration> = None;
         if tools::ytdlp_path().is_none() || tools::find_ffmpeg().is_none() {
             set_standing_status(&weak, "Setting up yt-dlp and ffmpeg…", true);
             // Without yt-dlp nothing works, so keep trying until it is there.
-            let mut failures = 0;
+            let mut tries = Retries::default();
             while tools::ytdlp_path().is_none() {
                 let mut result = Ok(());
                 with_setup_progress(&weak, || {
@@ -2042,19 +2064,20 @@ fn start_setup(weak: Weak<AppWindow>, shared: Arc<Shared>) {
                     set_standing_status(&weak, "There is no ready-made yt-dlp for this kind of computer", false);
                     break;
                 }
-                let unreachable = e.is::<tools::Unreachable>();
-                let problem = if unreachable {
+                let problem = if e.is::<tools::NoLuck>() {
                     "yt-dlp couldn't be downloaded. Check your internet; trying again soon"
                 } else {
                     "yt-dlp couldn't be put in place. Check the disk space and your antivirus; trying again later"
                 };
                 set_standing_status(&weak, problem, false);
-                failures += 1;
+                let wait = tries.failed(e.as_ref());
                 look_for_app_update();
-                wait_for_upkeep(&shared, try_again_in(failures, unreachable));
+                wait_for_upkeep(&shared, wait);
             }
             if tools::ytdlp_path().is_some() {
-                with_setup_progress(&weak, || next = see_to_ffmpeg());
+                if tools::find_ffmpeg().is_none() {
+                    with_setup_progress(&weak, || get_ffmpeg(&mut ffmpeg_tries));
+                }
                 tell_ffmpeg();
             }
             tell_version();
@@ -2066,65 +2089,69 @@ fn start_setup(weak: Weak<AppWindow>, shared: Arc<Shared>) {
         // From here on: a look at everything every few hours, or sooner when
         // something is missing or a download asks for it. Downloads go on
         // meanwhile.
-        let mut failures = 0;
+        let mut ytdlp_tries = Retries::default();
+        let mut asked = false;
         loop {
             look_for_app_update();
-            if let Some(soon) = next.take() {
-                wait_for_upkeep(&shared, soon);
-            }
-            let mut sooner = |t: Duration| next = Some(next.map_or(t, |n: Duration| n.min(t)));
+            let mut next = USUAL;
 
-            if tools::ytdlp_check_due() && !tools::ytdlp_staged() {
+            if tools::ytdlp_check_due() && !tools::ytdlp_staged() && (asked || ytdlp_tries.is_due()) {
                 match tools::fetch_ytdlp(&log) {
-                    Ok(()) => failures = 0,
+                    Ok(()) => ytdlp_tries = Retries::default(),
                     Err(e) => {
                         log(format!("yt-dlp wasn't updated: {e}"));
-                        failures += 1;
                         // (at least half an hour: there is one to work with)
-                        sooner(try_again_in(failures, false).max(Duration::from_secs(1800)));
+                        let wait = ytdlp_tries.failed(e.as_ref()).max(Duration::from_secs(1800));
+                        ytdlp_tries.due = Some(Instant::now() + wait);
                     }
                 }
             }
-            if tools::ytdlp_staged() {
+            if tools::ytdlp_staged() && (asked || ytdlp_tries.is_due()) {
                 // Its files can't be replaced while it runs: hold new downloads
                 // back for that moment, or wait until those going now are done.
                 *shared.setup_done.0.lock().unwrap() = false;
                 if shared.active.lock().unwrap().is_empty() && shared.running.lock().unwrap().is_empty() {
                     if let Err(e) = tools::place_ytdlp(&log) {
                         log(format!("The new yt-dlp couldn't be put in place yet: {e}"));
-                        sooner(Duration::from_secs(1800));
+                        ytdlp_tries.due = Some(Instant::now() + Duration::from_secs(1800));
                     }
                     tell_version();
                 } else {
-                    sooner(Duration::from_secs(30));
+                    next = Duration::from_secs(30);
                 }
                 let_downloads_go();
             }
 
             if tools::find_ffmpeg().is_none() {
-                if let Some(t) = see_to_ffmpeg() {
-                    sooner(t);
+                if ffmpeg_tries.is_due() {
+                    get_ffmpeg(&mut ffmpeg_tries);
+                    tell_ffmpeg();
                 }
-                tell_ffmpeg();
             } else if tools::ffmpeg_refresh_due() {
                 log("ffmpeg is over 30 days old — refreshing…".into());
                 if let Err(e) = tools::install_ffmpeg(&log) {
                     log(format!("ffmpeg wasn't refreshed ({e}); keeping the old one."));
                 }
             }
-            if next.is_none() {
-                wait_for_upkeep(&shared, USUAL);
+
+            // Until something is to be tried again, or it is time for a look.
+            for due in [&ytdlp_tries, &ffmpeg_tries].iter().filter_map(|t| t.due) {
+                let left = due.saturating_duration_since(Instant::now());
+                if !left.is_zero() {
+                    next = next.min(left + Duration::from_secs(1));
+                }
             }
+            asked = wait_for_upkeep(&shared, next);
         }
     });
 }
 
-/// Sleeps until upkeep is asked for, or for `at_most`.
-fn wait_for_upkeep(shared: &Shared, at_most: Duration) {
+/// Sleeps until upkeep is asked for (true) or for `at_most`.
+fn wait_for_upkeep(shared: &Shared, at_most: Duration) -> bool {
     let (lock, cv) = &shared.upkeep;
     let asked = lock.lock().unwrap();
     let (mut asked, _) = cv.wait_timeout_while(asked, at_most, |asked| !*asked).unwrap();
-    *asked = false;
+    std::mem::take(&mut *asked)
 }
 
 /// Windows 11 draws frameless windows square and without a shadow unless asked.
@@ -2228,7 +2255,6 @@ fn main() -> Result<(), slint::PlatformError> {
         max_parallel,
         quitting: AtomicBool::new(false),
         active: Mutex::new(HashMap::new()),
-        targets: Mutex::new(HashMap::new()),
         keys: Mutex::new(HashMap::new()),
         upkeep: (Mutex::new(false), Condvar::new()),
         cancelled: Mutex::new(HashSet::new()),
@@ -2279,6 +2305,10 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_on_top(settings.on_top.unwrap_or(false));
     ui.set_jobs(ModelRc::new(VecModel::<Job>::default()));
     let last_id = load_history(&ui, &shared);
+    std::thread::spawn({
+        let (shared, save_dir) = (shared.clone(), ui.get_save_dir().to_string());
+        move || sweep_workshops(&shared, &save_dir)
+    });
     refresh_summary(&ui);
     ui.set_grab_supported(browser::supported());
 
@@ -2768,17 +2798,15 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             }
             let before = shared.failed_requests.lock().unwrap().remove(&id);
-            if before.is_some_and(|b| b.out_dir != req.out_dir) {
-                discard_unfinished(&shared, id); // (nothing to go on with in another folder)
+            // Nothing to go on with in another folder or at another quality.
+            if let Some(before) = before.filter(|b| workshop(b) != workshop(&req)) {
+                let shared = shared.clone();
+                std::thread::spawn(move || close_workshop(&shared, &before));
             }
-            let unfinished = shared.targets.lock().unwrap().remove(&id);
             shared.files.lock().unwrap().remove(&id);
             remove_row(&ui, id);
             drop_thumbnail(&shared, id);
-            // The new try goes on from what is there, and answers for it.
-            if let (Some(new), Some(unfinished)) = (start_job(req), unfinished) {
-                shared.targets.lock().unwrap().entry(new).or_insert(unfinished);
-            }
+            start_job(req);
         })
     };
 
@@ -3366,7 +3394,14 @@ fn main() -> Result<(), slint::PlatformError> {
     instance::listen({
         let weak = ui.as_weak();
         move |link| {
-            let _ = weak.upgrade_in_event_loop(move |ui| ui.invoke_opened_again(link.into()));
+            // Heard only once the window's thread has taken it: while the app is
+            // closing, that doesn't happen any more.
+            let (done, wait) = std::sync::mpsc::channel();
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.invoke_opened_again(link.into());
+                let _ = done.send(());
+            });
+            wait.recv_timeout(Duration::from_secs(2)).is_ok()
         }
     });
 
@@ -3526,10 +3561,9 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let unfinished: Vec<i32> = shared.targets.lock().unwrap().keys().copied().collect();
-        for id in unfinished {
-            discard_unfinished(&shared, id);
-        }
+        let mut unfinished: Vec<Request> = shared.active.lock().unwrap().drain().map(|(_, r)| r).collect();
+        unfinished.extend(shared.failed_requests.lock().unwrap().drain().map(|(_, r)| r));
+        unfinished.iter().for_each(|req| close_workshop(&shared, req));
         uninstall::run();
     }
     result
@@ -3591,6 +3625,7 @@ mod tests {
         use super::friendly_error;
         assert!(friendly_error("ERROR: [generic] Unable to download webpage: HTTP Error 404: File not found").starts_with("Not found"));
         assert_eq!(friendly_error("ERROR: [youtube] abc: Video unavailable"), "This video is unavailable");
+        assert!(friendly_error("ERROR: 400000 bytes read, 2600000 more expected").starts_with("The connection was lost"));
         assert!(friendly_error("ERROR: Unsupported URL: https://example.com/").starts_with("No downloadable video"));
         assert!(friendly_error("ERROR: [youtube] abc: Sign in to confirm your age").contains("signed in"));
         // Anything unrecognised keeps its own words, without the lead-in.
@@ -3629,14 +3664,47 @@ mod tests {
     }
 
     #[test]
-    fn only_unfinished_parts_are_cleared_up() {
-        use super::is_leftover;
-        for part in [".mp4.part", ".f137.mp4.part", ".f137.mp4", ".f251.webm", ".f140.m4a.part-Frag12", ".f140.m4a.part-Frag12.part", ".mp4.ytdl", ".temp.mp4", ".f303-drc.webm", ".fvideo=2500000.mp4", ".faudio=128000.m4a.part"] {
-            assert!(is_leftover(part), "{part}");
+    fn unfinished_downloads_have_a_place_of_their_own() {
+        use super::{build_args, workshop, UNFINISHED};
+        let mut req = request("", "");
+        req.url = "https://youtu.be/abc".into();
+        req.out_dir = "/videos".into();
+        let own = workshop(&req);
+        assert!(own.starts_with(std::path::Path::new("/videos").join(UNFINISHED)));
+        // Known to every version of the app: what 40 leaves unfinished, 41 goes on with.
+        assert_eq!(own.file_name().unwrap().to_str().unwrap().len(), 12);
+        let same = Request { url: "https://www.youtube.com/watch?v=abc&t=5s".into(), browser: Some("edge".into()), ..req.clone() };
+        assert_eq!(workshop(&same), own, "another address, or a login, of the same download");
+        for other in [
+            Request { height: "720".into(), ..req.clone() },
+            Request { playlist: true, ..req.clone() },
+            Request { out_dir: "/other".into(), ..req.clone() },
+            Request { audio: "m4a".into(), ..req.clone() },
+        ] {
+            assert_ne!(workshop(&other), own);
         }
-        for finished in [".mp4", ".webm", ".m4a", " 1080p.mp4", " (2).mp4.part", ".srt", ".info.json", ""] {
-            assert!(!is_leftover(finished), "{finished}");
+        let args = build_args(&req, None);
+        assert!(args.contains(&"home:/videos".to_string()) && args.contains(&format!("temp:{}", own.display())));
+        let template = &args[args.iter().position(|a| a == "-o").unwrap() + 1];
+        assert!(std::path::Path::new(template).is_relative(), "or yt-dlp ignores the two above");
+    }
+
+    #[test]
+    fn only_the_download_is_kept_of_a_broken_off_conversion() {
+        let dir = std::env::temp_dir().join(format!("ytd-half-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("list")).unwrap();
+        let put = |name: &str| {
+            std::fs::write(dir.join(name), name).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        };
+        for name in ["a.webm", "a.mp3", "b.m4a", "c.webm.part", "c.webm.ytdl", "list/d.webm", "list/d.opus"] {
+            put(name);
         }
+        super::drop_half_converted(&dir);
+        let left = |name: &str| dir.join(name).exists();
+        assert!(left("a.webm") && left("b.m4a") && left("c.webm.part") && left("c.webm.ytdl") && left("list/d.webm"));
+        assert!(!left("a.mp3") && !left("list/d.opus"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

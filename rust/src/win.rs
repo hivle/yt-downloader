@@ -24,6 +24,10 @@ extern "system" {
     ) -> i32;
     fn RegDeleteTreeW(key: isize, sub_key: *const u16) -> i32;
 }
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
+}
 #[link(name = "user32")]
 extern "system" {
     fn GetClipboardSequenceNumber() -> u32;
@@ -103,6 +107,14 @@ pub fn system_program(name: &str) -> PathBuf {
         }
         None => name.into(),
     }
+}
+
+/// Keeps a folder out of sight in Explorer.
+pub fn hide_file(path: &std::path::Path) {
+    use std::os::windows::ffi::OsStrExt;
+    const HIDDEN: u32 = 0x2;
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe { SetFileAttributesW(path.as_ptr(), HIDDEN) };
 }
 
 /// Goes up every time anything is copied.

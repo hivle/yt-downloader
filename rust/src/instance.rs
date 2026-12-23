@@ -23,17 +23,19 @@ pub struct Only {
 pub fn claim(link: &str, relaunched: bool) -> Option<Only> {
     let started = Instant::now();
     let patience = Duration::from_secs(if relaunched { 15 } else { 3 });
-    let mut told = false;
+    let mut told: Option<imp::Message> = None;
     loop {
+        if told.as_mut().is_some_and(|m| m.was_heard()) {
+            return None;
+        }
         if let Some(lock) = imp::Lock::take() {
-            if told {
+            if told.is_some() {
                 imp::take_back();
             }
             return Some(Only { lock });
         }
-        if !told && (!relaunched || started.elapsed() >= patience) {
-            told = true;
-            imp::tell_other(link);
+        if told.is_none() && (!relaunched || started.elapsed() >= patience) {
+            told = Some(imp::tell_other(link));
         }
         if started.elapsed() >= patience {
             return None;
@@ -42,9 +44,10 @@ pub fn claim(link: &str, relaunched: bool) -> Option<Only> {
     }
 }
 
-/// Calls `hear` with the link (or nothing) each time another copy is started.
-/// Runs on a thread that sleeps in between.
-pub fn listen(hear: impl Fn(String) + Send + 'static) {
+/// Calls `hear` with the link (or nothing) each time another copy is started; it
+/// says whether it could do anything about it. Runs on a thread that sleeps in
+/// between.
+pub fn listen(hear: impl Fn(String) -> bool + Send + 'static) {
     std::thread::spawn(move || imp::listen(hear));
 }
 
@@ -88,24 +91,38 @@ mod imp {
             .join(format!("yt-downloader-{}-{:x}.sock", unsafe { libc::getuid() }, hash.finish()))
     }
 
-    pub fn tell_other(link: &str) {
-        if let Ok(mut stream) = UnixStream::connect(socket()) {
-            let _ = stream.write_all(link.as_bytes());
+    /// What was said to the other copy, which answers when it has heard it.
+    pub struct Message(Option<UnixStream>);
+
+    impl Message {
+        pub fn was_heard(&mut self) -> bool {
+            self.0.as_mut().is_some_and(|s| matches!(s.read(&mut [0u8; 1]), Ok(1)))
         }
+    }
+
+    pub fn tell_other(link: &str) -> Message {
+        Message(UnixStream::connect(socket()).ok().and_then(|mut stream| {
+            stream.write_all(link.as_bytes()).ok()?;
+            stream.shutdown(std::net::Shutdown::Write).ok()?;
+            stream.set_nonblocking(true).ok()?;
+            Some(stream)
+        }))
     }
 
     /// (nothing is left lying around: the other copy heard it or it didn't)
     pub fn take_back() {}
 
-    pub fn listen(hear: impl Fn(String)) {
+    pub fn listen(hear: impl Fn(String) -> bool) {
         let path = socket();
         let _ = std::fs::remove_file(&path);
         let Ok(listener) = UnixListener::bind(&path) else { return };
-        for stream in listener.incoming().flatten() {
+        for mut stream in listener.incoming().flatten() {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let mut link = String::new();
-            let _ = stream.take(16_384).read_to_string(&mut link);
-            hear(link);
+            let _ = (&mut stream).take(16_384).read_to_string(&mut link);
+            if hear(link) {
+                let _ = stream.write_all(b"1");
+            }
         }
     }
 }
@@ -160,32 +177,46 @@ mod imp {
         unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) }
     }
 
-    pub fn tell_other(link: &str) {
-        let _ = crate::store::write(&super::data_file("open-request.txt"), link.as_bytes());
+    fn request() -> std::path::PathBuf {
+        super::data_file("open-request.txt")
+    }
+
+    /// What was said to the other copy, which deletes it when it has heard it.
+    pub struct Message;
+
+    impl Message {
+        pub fn was_heard(&mut self) -> bool {
+            !request().exists()
+        }
+    }
+
+    pub fn tell_other(link: &str) -> Message {
+        let _ = crate::store::write(&request(), link.as_bytes());
         unsafe {
             // Only the program the user just started may bring a window forward;
             // pass that right on.
             AllowSetForegroundWindow(ANY_PROCESS);
             SetEvent(event());
         }
+        Message
     }
 
     /// The message was for a copy that has ended: don't hear it oneself.
     pub fn take_back() {
-        let _ = std::fs::remove_file(super::data_file("open-request.txt"));
+        let _ = std::fs::remove_file(request());
         unsafe { WaitForSingleObject(event(), 0) };
     }
 
-    pub fn listen(hear: impl Fn(String)) {
+    pub fn listen(hear: impl Fn(String) -> bool) {
         let event = event();
         if event == 0 {
             return;
         }
         while unsafe { WaitForSingleObject(event, u32::MAX) } == 0 {
-            let file = super::data_file("open-request.txt");
-            let link = std::fs::read_to_string(&file).unwrap_or_default();
-            let _ = std::fs::remove_file(&file);
-            hear(link);
+            let link = std::fs::read_to_string(request()).unwrap_or_default();
+            if hear(link) {
+                let _ = std::fs::remove_file(request());
+            }
         }
     }
 }

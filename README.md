@@ -162,6 +162,9 @@ A finished download shows what was saved and how big it is, for example
   mode if that was on.
 - **Closing with downloads running** stops them. They are still in the list the
   next time, and the round arrow goes on where each one stopped.
+- **Unfinished downloads** are kept in a hidden folder, `.ytd-unfinished`, inside
+  your save folder. A file appears in the save folder itself only when it is
+  complete, and the hidden folder goes away when nothing is unfinished.
 - **Only one copy runs at a time.** Starting the app again brings the one that is
   already running to the front.
 - **Hiding instead of closing.** On Windows, the minimize button hides the app

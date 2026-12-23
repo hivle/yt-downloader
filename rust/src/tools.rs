@@ -9,18 +9,25 @@ use crate::store::rename_patiently;
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// The other side couldn't be reached at all, as opposed to a download that broke
-/// off or a file that couldn't be put in place: trying again soon costs nothing.
+/// A download that failed because of the connection, as opposed to a file that
+/// arrived and couldn't be put in place.
 #[derive(Debug)]
-pub struct Unreachable(String);
+pub enum NoLuck {
+    /// The other side couldn't be reached at all.
+    Unreachable(String),
+    /// The connection was lost on the way.
+    BrokeOff(String),
+}
 
-impl std::fmt::Display for Unreachable {
+impl std::fmt::Display for NoLuck {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            NoLuck::Unreachable(e) | NoLuck::BrokeOff(e) => f.write_str(e),
+        }
     }
 }
 
-impl std::error::Error for Unreachable {}
+impl std::error::Error for NoLuck {}
 
 const EXE: &str = if cfg!(windows) { ".exe" } else { "" };
 
@@ -148,14 +155,14 @@ pub(crate) fn download(url: &str, dest: &Path) -> Res<()> {
         "yt-dlp"
     };
     let result = (|| -> Res<()> {
-        let resp = agent(true).get(url).call().map_err(|e| Unreachable(e.to_string()))?;
+        let resp = agent(true).get(url).call().map_err(|e| NoLuck::Unreachable(e.to_string()))?;
         let total = resp.header("content-length").and_then(|v| v.parse::<u64>().ok());
         let mut reader = resp.into_reader();
         let mut file = File::create(dest)?;
         let mut buffer = vec![0u8; 256 * 1024];
         let mut done = 0u64;
         loop {
-            let n = io::Read::read(&mut reader, &mut buffer)?;
+            let n = io::Read::read(&mut reader, &mut buffer).map_err(|e| NoLuck::BrokeOff(e.to_string()))?;
             if n == 0 {
                 break;
             }
@@ -326,7 +333,7 @@ pub fn fetch_ytdlp(log: &dyn Fn(String)) -> Res<()> {
             log(format!("Updating yt-dlp {cur} → {new}…"));
             stage_ytdlp(asset, Some(&new))
         }
-        (Some(_), Err(e)) => Err(Unreachable(format!("the update check failed: {e}")).into()),
+        (Some(_), Err(e)) => Err(NoLuck::Unreachable(format!("the update check failed: {e}")).into()),
         (None, latest) => {
             log("Downloading yt-dlp…".into());
             stage_ytdlp(asset, latest.ok().as_deref())
