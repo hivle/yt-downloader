@@ -2,6 +2,7 @@
 
 mod browser;
 mod instance;
+mod look;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -30,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use look::Look;
 use slint::winit_030::{winit, WinitWindowAccessor};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 
@@ -382,6 +384,31 @@ struct Request {
     auto_sign_in: bool,
 }
 
+enum Seen {
+    /// Being looked at.
+    Pending { with_ytdlp: bool },
+    Known(Look, Instant),
+}
+
+impl Seen {
+    fn now(look: Look) -> Seen {
+        Seen::Known(look, Instant::now())
+    }
+
+    /// What was found, unless it is time to look again.
+    fn known(&self) -> Option<&Look> {
+        const ASK_AGAIN: Duration = Duration::from_secs(180);
+        match self {
+            Seen::Known(look, at) if look.settled || at.elapsed() < ASK_AGAIN => Some(look),
+            _ => None,
+        }
+    }
+
+    fn pending(&self) -> bool {
+        matches!(self, Seen::Pending { .. })
+    }
+}
+
 /// Who may download now: the jobs waiting get their turn in the order they were
 /// started, which is the order of their ids.
 struct Turns {
@@ -427,9 +454,8 @@ struct Shared {
     unseen: Mutex<(usize, usize, String)>,
     /// The video page the browser is on, while Grab from browser is lit for it.
     browser_url: Mutex<Option<String>>,
-    /// Links asked about already: whether there is a video, or None while that is
-    /// being found out.
-    checked_links: Mutex<HashMap<String, Option<bool>>>,
+    /// What is known of the links looked at so far, by `page_id`.
+    looks: Mutex<HashMap<String, Seen>>,
     /// Every link on the clipboard when it was last looked at.
     clip_links: Mutex<Vec<String>>,
     /// Those of them that are new, which the Download button is offering.
@@ -578,14 +604,7 @@ fn download_label(text: &str, audio: bool) -> String {
 
 /// The same for links found on the clipboard. `compact` is for when the button
 /// shares its row with Grab from browser and has half the width.
-/// Without a sign that there is a video (`sure`) it only offers to try.
-fn clipboard_label(urls: &[String], compact: bool, sure: bool) -> String {
-    match urls {
-        [] => return String::new(),
-        [_] if !sure => return "Try copied link".into(),
-        many if !sure => return format!("Try {} copied links", many.len()),
-        _ => {}
-    }
+fn clipboard_label(urls: &[String], compact: bool) -> String {
     match (urls, compact) {
         ([], _) => String::new(),
         ([url], true) if url_is_youtube_channel(url) => "Clipboard channel".into(),
@@ -625,16 +644,8 @@ fn fetch_thumbnail(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, url: &
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let path = dir.join(format!("{stamp}-{id}.jpg"));
-        let fetched = (|| -> Result<(), Box<dyn std::error::Error>> {
-            use std::io::Read;
-            let resp = tools::agent(true).get(&url).call()?;
-            let mut bytes = Vec::new();
-            resp.into_reader().take(4_000_000).read_to_end(&mut bytes)?;
-            // Keep only what the row shows (72 x 44, doubled for sharp screens):
-            // a few kilobytes on disk and in memory instead of the full picture.
-            let small = image::load_from_memory(&bytes)?
-                .resize_to_fill(144, 88, image::imageops::FilterType::Triangle)
-                .to_rgb8();
+        let fetched = (|| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            let small = look::fetch_picture(&url)?;
             let file = std::io::BufWriter::new(std::fs::File::create(&path)?);
             image::codecs::jpeg::JpegEncoder::new_with_quality(file, 82).encode_image(&small)?;
             Ok(())
@@ -836,71 +847,182 @@ fn ask_ytdlp(shared: &Shared, args: &[&str]) -> Option<String> {
     ok.filter(|ok| *ok).map(|_| text)
 }
 
-/// Whether yt-dlp finds a video on a page, without downloading anything.
-fn page_has_video(shared: &Shared, url: &str) -> bool {
-    ask_ytdlp(shared, &["--no-warnings", "--simulate", "--flat-playlist", "--playlist-items", "1", "--print", "id", url])
-        .is_some_and(|out| !out.trim().is_empty())
+/// What yt-dlp finds on a page, without downloading anything.
+fn look_with_ytdlp(shared: &Shared, url: &str) -> Look {
+    let args = ["--no-warnings", "--encoding", "utf-8", "--simulate", "--flat-playlist", "--playlist-items", "1"];
+    ask_ytdlp(shared, &[&args[..], &["--print", look::DESCRIBE, url]].concat())
+        .and_then(|answer| look::from_ytdlp(&answer))
+        .unwrap_or_default()
 }
 
-/// Whether a link is to a site yt-dlp knows as one with videos. It can tell from
-/// the address: the link isn't opened.
-fn site_is_known(shared: &Shared, url: &str) -> bool {
-    ask_ytdlp(shared, &["--ignore-config", "--list-extractors", url]).is_some_and(|out| names_a_video_site(&out))
+/// Which of these links are to sites yt-dlp knows as ones with videos. It can
+/// tell from the address: the links aren't opened.
+fn on_known_sites(shared: &Shared, urls: &[String]) -> Option<HashSet<String>> {
+    let mut args = vec!["--ignore-config", "--list-extractors"];
+    args.extend(urls.iter().map(String::as_str));
+    ask_ytdlp(shared, &args).map(|out| links_to_video_sites(&out))
 }
 
-/// Reads yt-dlp's list of all sites, in which those that go with the link have it
-/// written under them, indented.
-fn names_a_video_site(list: &str) -> bool {
+/// Reads yt-dlp's list of all sites, in which the links that go with one are
+/// written under it, indented.
+fn links_to_video_sites(list: &str) -> HashSet<String> {
     /// Known to yt-dlp, but people copy links to them for other reasons. (Of
     /// YouTube, everything there is to download was recognised before; what is
     /// left are lists like "youtube:search_url".)
     const NOT_FOR_VIDEOS: [&str; 5] = ["generic", "Dropbox", "GoogleDrive", "AmazonStore", "youtube"];
-    let mut site = "";
+    let mut found = HashSet::new();
+    let mut counts = false;
     for line in list.lines() {
-        if !line.starts_with("  ") {
-            site = line.trim();
-        } else if !site.ends_with("(CURRENTLY BROKEN)") && !NOT_FOR_VIDEOS.iter().any(|n| site == *n || site.starts_with(&format!("{n}:"))) {
-            return true;
+        if line.starts_with("  ") {
+            if counts {
+                found.insert(line.trim().to_string());
+            }
+        } else {
+            let site = line.trim();
+            counts = !site.ends_with("(CURRENTLY BROKEN)")
+                && !NOT_FOR_VIDEOS.iter().any(|n| site == *n || site.starts_with(&format!("{n}:")));
         }
     }
-    false
+    found
+}
+
+/// Notes that a link is being looked at, unless it was already or it isn't the
+/// moment: yt-dlp is run once at a time, and whoever asks will ask again.
+fn begin_look(shared: &Shared, name: &str, with_ytdlp: bool) -> bool {
+    if with_ytdlp && !shared.setup_finished() {
+        return false;
+    }
+    let mut looks = shared.looks.lock().unwrap();
+    if looks.get(name).is_some_and(|l| l.pending() || l.known().is_some()) || (with_ytdlp && looks.values().any(|l| matches!(l, Seen::Pending { with_ytdlp: true }))) {
+        return false;
+    }
+    if looks.len() > 100 {
+        looks.retain(|_, l| l.pending());
+    }
+    looks.insert(name.to_string(), Seen::Pending { with_ytdlp });
+    true
+}
+
+/// Looks at a link on a thread of its own and has the buttons follow.
+fn look_aside(weak: &Weak<AppWindow>, shared: &Arc<Shared>, name: String, look: impl FnOnce(&Shared) -> Look + Send + 'static) {
+    let (weak, shared) = (weak.clone(), shared.clone());
+    std::thread::spawn(move || {
+        let look = look(&shared);
+        shared.looks.lock().unwrap().insert(name, Seen::now(look));
+        let _ = weak.upgrade_in_event_loop(move |ui| refresh_offer(&ui, &shared));
+    });
 }
 
 /// Whether a button may light up for a link. Where the address alone doesn't
-/// settle it, that is found out on the side, and until then the answer is no;
-/// each link is asked about once. A copied link can be anything, a private one
-/// for instance, so it is only opened if it is to a site known for videos.
+/// settle it, that is found out on the side, and until then the answer is no.
+/// Either way what is behind the link is looked up, for `show_preview`; once for
+/// each link. A copied link can be anything, a private one for instance, so it is
+/// only opened if it is to a site known for videos.
 fn has_video(weak: &Weak<AppWindow>, shared: &Arc<Shared>, url: &str, copied: bool) -> bool {
-    if browser::surely_video(url) || (copied && (url_is_youtube_channel(url) || url_is_playlist_only(url))) {
+    if browser::is_media_file(url) {
+        return true;
+    }
+    let name = page_id(url);
+    let known = shared.looks.lock().unwrap().get(&name).and_then(Seen::known).map(|look| look.video);
+    let youtube_id = name.strip_prefix("youtube:").map(String::from);
+    if youtube_id.is_some() || (is_youtube(url) && url_is_playlist_only(url)) {
+        if known.is_none() && begin_look(shared, &name, false) {
+            let url = url.to_string();
+            look_aside(weak, shared, name, move |_| look::at_youtube(youtube_id.as_deref(), &url));
+        }
+        return known.unwrap_or(true);
+    }
+    if copied && url_is_youtube_channel(url) {
         return true;
     }
     let likely = browser::is_grab_target(url);
-    if !likely && !copied {
-        return false;
+    if known.is_none() && (likely || copied) && begin_look(shared, &name, true) {
+        let url = url.to_string();
+        look_aside(weak, shared, name, move |shared| {
+            if likely {
+                return look_with_ytdlp(shared, &url);
+            }
+            match on_known_sites(shared, std::slice::from_ref(&url)) {
+                Some(known) if known.contains(&url) => look_with_ytdlp(shared, &url),
+                answer => Look { settled: answer.is_some(), ..Look::default() },
+            }
+        });
     }
-    if !shared.setup_finished() {
-        return false; // asked again when it is
+    known.unwrap_or(false)
+}
+
+/// Those of several copied links that are to sites with videos. A whole list
+/// isn't opened link by link: what the addresses say has to do.
+fn with_videos(weak: &Weak<AppWindow>, shared: &Arc<Shared>, urls: Vec<String>) -> Vec<String> {
+    /// (a command can only be so long)
+    const AT_ONCE: usize = 40;
+    let mark = |url: &str| format!("site|{url}");
+    let mut open: Vec<String> = Vec::new();
+    let found = urls
+        .into_iter()
+        .filter(|url| {
+            if browser::surely_video(url) || browser::is_grab_target(url) || url_is_youtube_channel(url) {
+                return true;
+            }
+            let looks = shared.looks.lock().unwrap();
+            let seen = looks.get(&mark(url));
+            if let Some(look) = seen.and_then(Seen::known) {
+                return look.video;
+            }
+            if !seen.is_some_and(Seen::pending) {
+                open.push(url.clone());
+            }
+            false
+        })
+        .collect();
+    open.truncate(AT_ONCE);
+    if let Some(first) = open.first().filter(|first| begin_look(shared, &mark(first), true)).cloned() {
+        look_aside(weak, shared, mark(&first), move |shared| {
+            let known = on_known_sites(shared, &open);
+            let look = |url: &str| Look {
+                video: known.as_ref().is_some_and(|k| k.contains(url)),
+                settled: known.is_some(),
+                ..Look::default()
+            };
+            shared.looks.lock().unwrap().extend(open[1..].iter().map(|u| (mark(u), Seen::now(look(u)))));
+            look(&first)
+        });
     }
-    let mut known = shared.checked_links.lock().unwrap();
-    if let Some(answer) = known.get(url) {
-        return *answer == Some(true);
+    found
+}
+
+/// Shows what the button that is lit would download: the title, whose it is and a
+/// picture, for the copied link or else for the page in the browser.
+fn show_preview(ui: &AppWindow, shared: &Shared) {
+    thread_local! {
+        static SHOWN: RefCell<String> = const { RefCell::new(String::new()) };
     }
-    // One at a time; whoever asks will ask again.
-    if known.values().any(|answer| answer.is_none()) {
-        return false;
-    }
-    if known.len() > 300 {
-        known.clear();
-    }
-    known.insert(url.to_string(), None);
-    drop(known);
-    let (weak, shared, url) = (weak.clone(), shared.clone(), url.to_string());
-    std::thread::spawn(move || {
-        let answer = (likely || site_is_known(&shared, &url)) && page_has_video(&shared, &url);
-        shared.checked_links.lock().unwrap().insert(url, Some(answer));
-        let _ = weak.upgrade_in_event_loop(move |ui| refresh_offer(&ui, &shared));
+    let copied = shared.clip_urls.lock().unwrap();
+    let (url, whose) = match copied.as_slice() {
+        [url] => (Some(url.clone()), "Copied link"),
+        _ => (shared.browser_url.lock().unwrap().clone().filter(|_| ui.get_grab_ready()), "In your browser"),
+    };
+    drop(copied);
+    let look = url.as_deref().and_then(|url| {
+        if browser::is_media_file(url) {
+            return Some(look::at_file(url));
+        }
+        let looks = shared.looks.lock().unwrap();
+        looks.get(&page_id(url)).and_then(Seen::known).filter(|look| look.video && !look.title.is_empty()).cloned()
     });
-    false
+    // Only touched when something else is to be shown: this is asked often.
+    let now = look.as_ref().and(url).map(|url| format!("{whose} {url}")).unwrap_or_default();
+    if SHOWN.with_borrow(|shown| *shown == now) {
+        return;
+    }
+    SHOWN.set(now);
+    ui.set_preview_shown(look.is_some());
+    if let Some(look) = look {
+        ui.set_preview_title(look.title.into());
+        ui.set_preview_detail(if look.detail.is_empty() { whose.into() } else { format!("{} · {whose}", look.detail).into() });
+        ui.set_preview_has_picture(look.picture.is_some());
+        ui.set_preview_picture(look.picture.map(slint::Image::from_rgb8).unwrap_or_default());
+    }
 }
 
 /// Works out what the Download button offers from the clipboard, and with it
@@ -913,16 +1035,15 @@ fn refresh_offer(ui: &AppWindow, shared: &Arc<Shared>) {
         let links = shared.clip_links.lock().unwrap();
         links.iter().filter(|u| !taken.contains(&request_key(u, &probe))).cloned().collect()
     };
-    let sure = match fresh.as_slice() {
-        [url] => has_video(&ui.as_weak(), shared, url, true),
-        // (a whole list isn't gone through; what it looks like has to do)
-        many => many.iter().any(|u| browser::surely_video(u) || browser::is_grab_target(u)),
+    let (weak, some) = (ui.as_weak(), !fresh.is_empty());
+    let fresh: Vec<String> = match fresh.as_slice() {
+        [url] => Some(url.clone()).filter(|u| has_video(&weak, shared, u, true)).into_iter().collect(),
+        _ => with_videos(&weak, shared, fresh),
     };
-    let label = clipboard_label(&fresh, ui.get_grab_supported(), sure);
+    // (then the button can say why it is grey)
+    ui.set_clipboard_other(some && fresh.is_empty());
+    let label = clipboard_label(&fresh, ui.get_grab_supported());
     *shared.clip_urls.lock().unwrap() = fresh;
-    if ui.get_clipboard_sure() != sure {
-        ui.set_clipboard_sure(sure);
-    }
     if ui.get_clipboard_label() != label.as_str() {
         ui.set_clipboard_label(label.into());
     }
@@ -941,12 +1062,14 @@ fn refresh_grab_light(ui: &AppWindow, shared: &Shared) {
         .map(|p| {
             let id = page_id(&p);
             !taken.contains(&request_key(&p, &current_choice(ui)))
-                && !(ui.get_clipboard_sure() && copied.iter().any(|c| page_id(c) == id))
+                && !copied.iter().any(|c| page_id(c) == id)
         })
         .unwrap_or(false);
+    drop((copied, taken));
     if ui.get_grab_ready() != ready {
         ui.set_grab_ready(ready);
     }
+    show_preview(ui, shared);
 }
 
 /// Drops everything kept about jobs whose rows are gone, and deletes what the
@@ -2376,6 +2499,13 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
 
+    // Diagnostic: print what YouTube says about a video, then exit.
+    if std::env::args().nth(1).as_deref() == Some("--print-look") {
+        let look = look::at_youtube(None, &std::env::args().nth(2).unwrap_or_default());
+        println!("video {} | {} | {} | picture {}", look.video, look.title, look.detail, look.picture.is_some());
+        return Ok(());
+    }
+
     // Diagnostic: print what the Grab button's light goes by, then exit.
     if std::env::args().nth(1).as_deref() == Some("--print-front-url") {
         println!("window: {}", browser::front_window().unwrap_or_else(|| "(no browser in sight)".into()));
@@ -2446,7 +2576,7 @@ fn main() -> Result<(), slint::PlatformError> {
         needs_sign_in: Mutex::new(HashMap::new()),
         unseen: Mutex::new((0, 0, String::new())),
         browser_url: Mutex::new(None),
-        checked_links: Mutex::new(HashMap::new()),
+        looks: Mutex::new(HashMap::new()),
         clip_links: Mutex::new(Vec::new()),
         clip_urls: Mutex::new(Vec::new()),
         minimized: AtomicBool::new(false),
@@ -2674,7 +2804,10 @@ fn main() -> Result<(), slint::PlatformError> {
             shared.active.lock().unwrap().insert(id, req.clone());
             shared.turns.0.lock().unwrap().waiting.insert(id);
             with_jobs(&ui, |jobs| {
-                jobs.insert(0, Job { id, title: req.url.clone().into(), status: "Starting…".into(), active: true, ..Default::default() });
+                // (its title, if it was looked up already)
+                let title = shared.looks.lock().unwrap().get(&page_id(&req.url)).and_then(Seen::known).map(|l| l.title.clone());
+                let title = title.filter(|t| !t.is_empty()).unwrap_or_else(|| req.url.clone());
+                jobs.insert(0, Job { id, title: title.into(), status: "Starting…".into(), active: true, ..Default::default() });
             });
             ui.set_jobs_started(ui.get_jobs_started() + 1); // (brings the new row into view)
             refresh_summary(&ui);
@@ -3751,10 +3884,10 @@ mod tests {
         assert_eq!(download_label("https://www.youtube.com/@someone", false), "Download channel");
         assert_eq!(download_label("https://youtu.be/a https://youtu.be/b", false), "Download 2 links");
         let links = |text: &str| extract_urls(text);
-        assert_eq!(clipboard_label(&links("nothing"), true, false), "");
-        assert_eq!(clipboard_label(&links("https://youtu.be/a"), false, true), "Download from clipboard");
-        assert_eq!(clipboard_label(&links("https://youtu.be/a"), true, true), "From clipboard");
-        assert_eq!(clipboard_label(&links("https://www.youtube.com/playlist?list=PL1"), true, true), "Clipboard playlist");
+        assert_eq!(clipboard_label(&links("nothing"), true), "");
+        assert_eq!(clipboard_label(&links("https://youtu.be/a"), false), "Download from clipboard");
+        assert_eq!(clipboard_label(&links("https://youtu.be/a"), true), "From clipboard");
+        assert_eq!(clipboard_label(&links("https://www.youtube.com/playlist?list=PL1"), true), "Clipboard playlist");
         assert_eq!(
             small_thumbnail("https://i.ytimg.com/vi_webp/abc-_123XYZ/maxresdefault.webp"),
             "https://i.ytimg.com/vi/abc-_123XYZ/mqdefault.jpg"
@@ -3763,17 +3896,13 @@ mod tests {
     }
 
     #[test]
-    fn copied_links_without_a_sign_of_video_are_only_offered_to_try() {
-        use super::{clipboard_label, names_a_video_site};
-        let links = |text: &str| extract_urls(text);
-        assert_eq!(clipboard_label(&links("https://example.com/a"), true, false), "Try copied link");
-        assert_eq!(clipboard_label(&links("https://a.example/1 https://a.example/2"), false, false), "Try 2 copied links");
-        let list = |site: &str| format!("ARD\nArteTV\n{site}\n  https://a.example/1\nZype\ngeneric\n  https://a.example/1\n");
-        assert!(names_a_video_site(&list("vimeo")));
+    fn tells_sites_with_videos_from_others() {
+        use super::links_to_video_sites;
+        let list = |site: &str| format!("ARD\nArteTV\n{site}\n  https://a.example/1\nZype\ngeneric\n  https://a.example/1\n  https://b.example/2\n");
+        assert_eq!(links_to_video_sites(&list("vimeo")).into_iter().collect::<Vec<_>>(), ["https://a.example/1"]);
         for not in ["Dropbox", "GoogleDrive:Folder", "AmazonStore", "youtube:search_url", "Foo (CURRENTLY BROKEN)"] {
-            assert!(!names_a_video_site(&list(not)), "{not}");
+            assert!(links_to_video_sites(&list(not)).is_empty(), "{not}");
         }
-        assert!(!names_a_video_site("vimeo\nyoutube\ngeneric\n  https://a.example/1\n"));
     }
 
     #[test]

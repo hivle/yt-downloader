@@ -71,7 +71,7 @@ fn covered_share(window: Bounds, above: &[Bounds]) -> f32 {
 }
 
 /// Whether an address is that of a video or sound file itself.
-fn is_media_file(url: &str) -> bool {
+pub fn is_media_file(url: &str) -> bool {
     let l = url.to_lowercase();
     let path = l.split_once("://").map(|p| p.1).unwrap_or(&l).split(['?', '#']).next().unwrap_or("");
     path.contains('/')
@@ -113,10 +113,10 @@ const VIDEO_PAGES: &[(&str, &[&str])] = &[
     ("b23.tv", &[""]),
     ("dailymotion.com", &["video/"]),
     ("dai.ly", &[""]),
-    ("facebook.com", &["watch", "/videos/", "reel/"]),
+    ("facebook.com", &["watch", "/videos/", "reel/", "share/v/", "share/r/"]),
     ("fb.watch", &[""]),
     ("instagram.com", &["reel/", "reels/", "p/", "tv/"]),
-    ("reddit.com", &["/comments/"]),
+    ("reddit.com", &["/comments/", "/s/"]),
     ("v.redd.it", &[""]),
     ("soundcloud.com", &["/"]),
     ("nicovideo.jp", &["watch/"]),

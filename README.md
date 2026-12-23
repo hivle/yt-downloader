@@ -72,12 +72,17 @@ The Download button is grey when there is nothing to download, and its words
 say what it is about to do: *Download*, *Download playlist*, *Download
 channel*, *Download 3 links*.
 
-It lights up for a copied link only when there is a video behind it. A YouTube
-video or a link to a video file is clear from the address. For other sites the
-app asks yt-dlp, which can tell from the address whether it is a site with
-videos; if so, it looks whether that very page has one, which takes a few
-seconds. A link to any other site is never opened. The button then stays plain
-and reads **Try copied link**, because there may still be a video.
+It lights up for a copied link only when there is a video behind it, and shows
+the title and picture of that video underneath. *Grab from browser* does the same
+for the page in your browser.
+
+- **YouTube:** the app asks YouTube for the title and picture of the video. That
+  is one small request, without your login. A deleted video leaves the button grey.
+- **Other sites:** yt-dlp can tell from the address whether it is a site with
+  videos. If so, the app looks whether that very page has one, which takes a few
+  seconds.
+- **Any other link** is never opened, and the button stays grey. To try such a
+  link anyway, paste it into the box.
 
 To know whether a link has been copied, the app looks at the clipboard about once
 a second while the link bar is empty. Nothing from the clipboard is saved. Once a
