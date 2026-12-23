@@ -193,6 +193,64 @@ jobs:
           Write-Host "Notices recorded under the app's own name: $n"
           if ($n -lt 1) { throw "No notice recorded under the app's own name" }
 
+      # A second copy hands its link to the first and ends; the first one comes
+      # back from the tray for it. Then: closing, and uninstalling from a folder
+      # with an awkward name.
+      - name: One copy, tray and uninstall check (Windows)
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class U {
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, IntPtr e);
+            public static void Click(int x, int y) { SetCursorPos(x, y); System.Threading.Thread.Sleep(300); mouse_event(2,0,0,0,IntPtr.Zero); System.Threading.Thread.Sleep(80); mouse_event(4,0,0,0,IntPtr.Zero); }
+          }
+          "@
+          [U]::SetProcessDPIAware() | Out-Null
+          $data = "$env:LOCALAPPDATA\YtDownloader"
+          $dir = Join-Path $env:RUNNER_TEMP "a & b %TEMP% (1)"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $exe = Join-Path $dir "YtDownloader.exe"
+          Copy-Item rust\target\release\yt-downloader.exe $exe
+          $srv = Start-Process python -ArgumentList "-m","http.server","8766","--bind","127.0.0.1" -WorkingDirectory testsrv -PassThru -WindowStyle Hidden
+          Copy-Item (Get-ChildItem testsrv | Select-Object -First 1).FullName testsrv\second.mp4
+          $p = Start-Process -FilePath $exe -PassThru; Start-Sleep 8; $p.Refresh(); $h = $p.MainWindowHandle
+          if ($h -eq [IntPtr]::Zero) { throw "no window" }
+
+          $r = New-Object U+RECT; [U]::GetWindowRect($h, [ref]$r) | Out-Null
+          $s = ($r.R - $r.L) / 440.0
+          Write-Host "window $($r.L),$($r.T) $($r.R - $r.L)x$($r.B - $r.T)"
+          [U]::Click([int]($r.R - 77 * $s), [int]($r.T + 17 * $s)); Start-Sleep 2
+          $hidden = -not [U]::IsWindowVisible($h); Write-Host "hidden in the tray: $hidden"
+
+          $q = Start-Process -FilePath $exe -ArgumentList "http://127.0.0.1:8766/second.mp4" -PassThru
+          if (-not $q.WaitForExit(8000)) { throw "the second copy did not end" }
+          Start-Sleep 12
+          if ($p.HasExited) { throw "the first copy is gone" }
+          Write-Host "visible again: $([U]::IsWindowVisible($h))"
+          if (-not [U]::IsWindowVisible($h)) { throw "the first copy did not come back" }
+          if (-not (Get-ChildItem "$env:USERPROFILE\Videos\YouTube" -Filter "second*")) { throw "the second copy's link was not downloaded" }
+          if (-not $hidden) { throw "minimize did not hide the window" }
+          $p.CloseMainWindow() | Out-Null
+          if (-not $p.WaitForExit(8000)) { throw "the app did not close" }
+          Get-Content "$data\history.json"; Get-Content "$data\settings.json"
+          if (Get-Process yt-dlp -ErrorAction SilentlyContinue) { throw "yt-dlp was left running" }
+
+          Start-Process -FilePath $exe -ArgumentList "--uninstall" -Wait; Start-Sleep 8
+          if (Test-Path $exe) { throw "the app file is still there" }
+          if (Test-Path $data) { Get-ChildItem $data -Recurse | Select-Object -First 20 FullName; throw "the data folder is still there" }
+          if (Test-Path "HKCU:\Software\Classes\AppUserModelId\YtDownloader.App") { throw "the registry key is still there" }
+          if (-not (Get-ChildItem "$env:USERPROFILE\Videos\YouTube" -Filter "second*")) { throw "a downloaded video was deleted" }
+          Stop-Process -Id $srv.Id -Force
+          Write-Host "all good"
+
       # ---- Package ----
       - name: Package (Windows)
         if: always() && matrix.name == 'windows'
@@ -229,6 +287,7 @@ jobs:
             <key>CFBundleVersion</key><string>${{ github.run_number }}</string>
             <key>LSMinimumSystemVersion</key><string>11.0</string>
             <key>NSHighResolutionCapable</key><true/>
+            <key>NSAppleEventsUsageDescription</key><string>To read the address of the video open in your browser when you press Grab from browser.</string>
           </dict></plist>
           PLIST
           codesign --force --deep -s - "$APP"

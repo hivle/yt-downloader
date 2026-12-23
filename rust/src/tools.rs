@@ -5,6 +5,8 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::store::rename_patiently;
+
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const EXE: &str = if cfg!(windows) { ".exe" } else { "" };
@@ -71,9 +73,45 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+/// The address to use from a Windows proxy setting, which is either one
+/// "host:port" for everything or a list like "http=a:80;https=b:81;socks=c:82".
+#[cfg(any(windows, test))]
+pub(crate) fn pick_proxy(setting: &str) -> Option<String> {
+    let setting = setting.trim();
+    if setting.is_empty() {
+        return None;
+    }
+    let with_scheme = |address: &str, scheme: &str| {
+        if address.contains("://") { address.to_string() } else { format!("{scheme}://{address}") }
+    };
+    if !setting.contains('=') {
+        return Some(with_scheme(setting, "http"));
+    }
+    let find = |name: &str| {
+        setting.split(';').filter_map(|p| p.trim().split_once('=')).find(|p| p.0.eq_ignore_ascii_case(name)).map(|p| p.1.trim())
+    };
+    find("https")
+        .or_else(|| find("http"))
+        .map(|a| with_scheme(a, "http"))
+        .or_else(|| find("socks").map(|a| with_scheme(a, "socks5")))
+}
+
 pub(crate) fn agent(follow_redirects: bool) -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .try_proxy_from_env(true)
+    #[allow(unused_mut)]
+    let mut builder = ureq::AgentBuilder::new().try_proxy_from_env(true);
+    // Browsers and yt-dlp follow the proxy set in Windows; so must setup.
+    #[cfg(windows)]
+    {
+        let from_env = ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+            .iter()
+            .any(|n| std::env::var_os(n).is_some_and(|v| !v.is_empty()));
+        if !from_env {
+            if let Some(proxy) = crate::win::system_proxy().and_then(|p| ureq::Proxy::new(p).ok()) {
+                builder = builder.proxy(proxy);
+            }
+        }
+    }
+    builder
         .redirects(if follow_redirects { 8 } else { 0 })
         .timeout_connect(Duration::from_secs(20))
         .timeout_read(Duration::from_secs(60))
@@ -89,6 +127,8 @@ pub static DOWNLOAD_PROGRESS: std::sync::Mutex<Option<(&'static str, u64, Option
 pub(crate) fn download(url: &str, dest: &Path) -> Res<()> {
     let what = if url.to_lowercase().contains("ffmpeg") {
         "ffmpeg"
+    } else if url.contains("deno") {
+        "the sign-in helper"
     } else if url.contains("YtDownloader") {
         "the new version"
     } else {
@@ -200,9 +240,9 @@ fn install_ytdlp(asset: &str, tag: Option<&str>) -> Res<()> {
         // Swap folders by renaming, and put the old copy back if the swap fails.
         let _ = fs::remove_dir_all(&old);
         if target.exists() {
-            fs::rename(&target, &old)?;
+            rename_patiently(&target, &old)?;
         }
-        if let Err(e) = fs::rename(&staging, &target) {
+        if let Err(e) = rename_patiently(&staging, &target) {
             if old.exists() && !target.exists() {
                 let _ = fs::rename(&old, &target);
             }
@@ -215,6 +255,26 @@ fn install_ytdlp(asset: &str, tag: Option<&str>) -> Res<()> {
     let _ = fs::remove_dir_all(&staging);
     let _ = fs::remove_dir_all(&old);
     result
+}
+
+/// Whether a ready-made yt-dlp exists for this kind of computer at all.
+pub fn ytdlp_available() -> bool {
+    ytdlp_asset().is_some()
+}
+
+/// Whether yt-dlp is missing or hasn't been compared with the newest one today.
+pub fn ytdlp_check_due() -> bool {
+    ytdlp_available() && (ytdlp_path().is_none() || !younger_than(&stamp_file(), Duration::from_secs(24 * 3600)))
+}
+
+/// Makes the next `ensure_ytdlp` really look for a newer yt-dlp, even if one
+/// was already looked for today. With `broken`, the copy that is there counts
+/// as damaged and is replaced whatever its version.
+pub fn recheck_ytdlp(broken: bool) {
+    let _ = fs::remove_file(stamp_file());
+    if broken {
+        let _ = fs::remove_file(ytdlp_dir().join("VERSION.txt"));
+    }
 }
 
 pub fn ensure_ytdlp(log: &dyn Fn(String)) -> Res<()> {
@@ -237,6 +297,8 @@ pub fn ensure_ytdlp(log: &dyn Fn(String)) -> Res<()> {
         }
     };
 
+    // Done for today only if this copy is now known to be the newest.
+    let mut settled = latest.is_some();
     match (&current, &latest) {
         (None, _) => {
             log("Downloading yt-dlp…".into());
@@ -247,16 +309,68 @@ pub fn ensure_ytdlp(log: &dyn Fn(String)) -> Res<()> {
             log(format!("Updating yt-dlp {cur} → {new}…"));
             match install_ytdlp(asset, Some(new)) {
                 Ok(()) => log(format!("yt-dlp {new} installed.")),
-                Err(e) => log(format!("yt-dlp update failed ({e}); keeping {cur}.")),
+                Err(e) => {
+                    settled = false;
+                    log(format!("yt-dlp update failed ({e}); keeping {cur}."));
+                }
             }
         }
         (Some(cur), _) => log(format!("yt-dlp {cur} is up to date.")),
     }
 
-    if latest.is_some() {
+    if settled {
         let _ = fs::write(stamp_file(), "checked");
     }
     Ok(())
+}
+
+fn local_deno() -> PathBuf {
+    app_dir().join(format!("deno{EXE}"))
+}
+
+/// What YouTube downloads need when signed in: yt-dlp has to run a piece of the
+/// site's own JavaScript, and Deno is what it runs it with. Without a login
+/// yt-dlp manages without. The app's own copy, if it has been fetched.
+pub fn deno_path() -> Option<PathBuf> {
+    Some(local_deno()).filter(|p| p.is_file())
+}
+
+/// Fetches Deno (about 40 MB, once) unless it is there or on the system, where
+/// yt-dlp finds it by itself. Downloads that need it at the same time wait for
+/// the one that fetches it.
+pub fn ensure_deno(log: &dyn Fn(String)) -> Res<()> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let name = format!("deno{EXE}");
+    let on_system = std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join(&name).is_file()));
+    if on_system || deno_path().is_some() {
+        return Ok(());
+    }
+    let target = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        _ => return Err("the sign-in helper has no ready-made build for this kind of computer".into()),
+    };
+    let archive = app_dir().join("deno-download.zip");
+    let staged = app_dir().join("deno.new");
+    let result = (|| -> Res<()> {
+        fs::create_dir_all(app_dir())?;
+        log("Downloading the sign-in helper (Deno)…".into());
+        download(&format!("https://github.com/denoland/deno/releases/latest/download/deno-{target}.zip"), &archive)?;
+        let mut zip = zip::ZipArchive::new(File::open(&archive)?)?;
+        io::copy(&mut zip.by_name(&name)?, &mut File::create(&staged)?)?;
+        make_executable(&staged);
+        rename_patiently(&staged, &local_deno())?;
+        log("Sign-in helper ready.".into());
+        Ok(())
+    })();
+    let _ = fs::remove_file(&archive);
+    let _ = fs::remove_file(&staged);
+    result
 }
 
 /// Where to get a ready-made ffmpeg for this system: (url, kind).
@@ -321,21 +435,33 @@ fn extract_ffmpeg(archive: &Path, kind: &str, dest: &Path) -> Res<()> {
     Ok(())
 }
 
+/// Gets ffmpeg if this computer has none.
 pub fn ensure_ffmpeg(log: &dyn Fn(String)) -> Res<()> {
-    let local = local_ffmpeg();
-    match find_ffmpeg() {
-        Some(p) if p != local => {
-            log(format!("Using ffmpeg at {}.", p.display()));
-            return Ok(());
-        }
-        Some(_) if younger_than(&local, Duration::from_secs(30 * 24 * 3600)) => {
-            log("ffmpeg is current.".into());
-            return Ok(());
-        }
-        Some(_) => log("ffmpeg is over 30 days old — refreshing…".into()),
-        None => log("ffmpeg not found — downloading (large, one-time)…".into()),
+    if let Some(p) = find_ffmpeg() {
+        log(format!("Using ffmpeg at {}.", p.display()));
+        return Ok(());
     }
+    log("ffmpeg not found — downloading (large, one-time)…".into());
+    install_ffmpeg(log)
+}
 
+/// Whether the app's own ffmpeg is in use and more than a month old. Asked for
+/// at most once a day, so that a refresh that keeps failing isn't repeated.
+pub fn ffmpeg_refresh_due() -> bool {
+    let local = local_ffmpeg();
+    let asked = app_dir().join("last-ffmpeg-check.txt");
+    let due = find_ffmpeg() == Some(local.clone())
+        && !younger_than(&local, Duration::from_secs(30 * 24 * 3600))
+        && !younger_than(&asked, Duration::from_secs(24 * 3600));
+    if due {
+        let _ = fs::write(asked, "checked");
+    }
+    due
+}
+
+/// Fetches ffmpeg and puts it in place, over an older copy if there is one.
+/// The older copy stays until the new one is complete.
+pub fn install_ffmpeg(log: &dyn Fn(String)) -> Res<()> {
     let (url, kind) = ffmpeg_source().ok_or("no ready-made ffmpeg for this kind of computer; please install ffmpeg")?;
     fs::create_dir_all(app_dir())?;
     let archive = app_dir().join("ffmpeg-download.tmp");
@@ -345,8 +471,7 @@ pub fn ensure_ffmpeg(log: &dyn Fn(String)) -> Res<()> {
         download(url, &archive)?;
         log("Extracting ffmpeg…".into());
         extract_ffmpeg(&archive, kind, &staged)?;
-        let _ = fs::remove_file(&local);
-        fs::rename(&staged, &local)?;
+        rename_patiently(&staged, &local_ffmpeg())?;
         Ok(())
     })();
     let _ = fs::remove_file(&archive);
@@ -376,62 +501,67 @@ fn browser_from_id(id: &str) -> Option<&'static str> {
     .map(|(_, name)| *name)
 }
 
-pub(crate) fn command_output(program: &str, args: &[&str]) -> Option<String> {
-    let mut cmd = std::process::Command::new(program);
-    cmd.args(args).stdin(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // no console window
-    }
-    let out = cmd.output().ok()?;
+#[cfg(not(windows))]
+fn command_output(program: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// The system's default web browser, as a yt-dlp browser name, if it is one yt-dlp can read.
+#[cfg(windows)]
 pub fn default_browser() -> Option<&'static str> {
-    if cfg!(windows) {
-        let out = command_output(
-            "reg",
-            &[
-                "query",
-                r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
-                "/v",
-                "ProgId",
-            ],
-        )?;
-        let prog_id = out.lines().find(|l| l.contains("ProgId"))?.split_whitespace().last()?.to_string();
-        browser_from_id(&prog_id)
-    } else if cfg!(target_os = "macos") {
-        // No handler recorded for https means the user never changed it from Safari.
-        let out = command_output(
-            "defaults",
-            &["read", "com.apple.LaunchServices/com.apple.launchservices.secure", "LSHandlers"],
-        )
-        .unwrap_or_default();
-        let mut handler: Option<String> = None;
-        for block in out.split('}') {
-            if block.contains("LSHandlerURLScheme = https;") {
-                handler = block
-                    .lines()
-                    .find(|l| l.contains("LSHandlerRoleAll"))
-                    .and_then(|l| l.split('=').nth(1))
-                    .map(|v| v.trim().trim_matches(|c| c == '"' || c == ';').to_string());
-            }
+    browser_from_id(&crate::win::user_text(
+        r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+        "ProgId",
+    )?)
+}
+
+/// The system's default web browser, as a yt-dlp browser name, if it is one yt-dlp can read.
+#[cfg(target_os = "macos")]
+pub fn default_browser() -> Option<&'static str> {
+    // No handler recorded for https means the user never changed it from Safari.
+    let out = command_output(
+        "defaults",
+        &["read", "com.apple.LaunchServices/com.apple.launchservices.secure", "LSHandlers"],
+    )
+    .unwrap_or_default();
+    let mut handler: Option<String> = None;
+    for block in out.split('}') {
+        if block.contains("LSHandlerURLScheme = https;") {
+            handler = block
+                .lines()
+                .find(|l| l.contains("LSHandlerRoleAll"))
+                .and_then(|l| l.split('=').nth(1))
+                .map(|v| v.trim().trim_matches(|c| c == '"' || c == ';').to_string());
         }
-        match handler {
-            Some(id) => browser_from_id(&id),
-            None => Some("safari"),
-        }
-    } else {
-        let out = command_output("xdg-settings", &["get", "default-web-browser"])?;
-        browser_from_id(out.trim())
     }
+    match handler {
+        Some(id) => browser_from_id(&id),
+        None => Some("safari"),
+    }
+}
+
+/// The system's default web browser, as a yt-dlp browser name, if it is one yt-dlp can read.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn default_browser() -> Option<&'static str> {
+    let out = command_output("xdg-settings", &["get", "default-web-browser"])?;
+    browser_from_id(out.trim())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::browser_from_id;
+    use super::{browser_from_id, pick_proxy};
+
+    #[test]
+    fn reads_every_form_of_the_windows_proxy_setting() {
+        assert_eq!(pick_proxy("10.0.0.1:8080").as_deref(), Some("http://10.0.0.1:8080"));
+        assert_eq!(pick_proxy("http=a:80;https=b:81;socks=c:82").as_deref(), Some("http://b:81"));
+        assert_eq!(pick_proxy("http=a:80").as_deref(), Some("http://a:80"));
+        assert_eq!(pick_proxy("socks=127.0.0.1:1080").as_deref(), Some("socks5://127.0.0.1:1080"));
+        assert_eq!(pick_proxy("socks5://c:82").as_deref(), Some("socks5://c:82"));
+        assert_eq!(pick_proxy("ftp=a:21"), None);
+        assert_eq!(pick_proxy("  "), None);
+    }
 
     #[test]
     fn maps_system_browser_ids() {

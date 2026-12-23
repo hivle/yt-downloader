@@ -5,6 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use crate::store::rename_patiently;
 use crate::tools;
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -61,7 +62,7 @@ pub fn can_self_install() -> bool {
     asset_name().is_some()
 }
 
-fn sibling(exe: &PathBuf, suffix: &str) -> PathBuf {
+pub(crate) fn sibling(exe: &PathBuf, suffix: &str) -> PathBuf {
     let mut name = exe.file_name().unwrap_or_default().to_os_string();
     name.push(suffix);
     exe.with_file_name(name)
@@ -94,7 +95,7 @@ pub fn install() -> Res<()> {
                 return Err("the download didn't contain the app".into());
             }
         } else {
-            fs::rename(&download, &new)?;
+            rename_patiently(&download, &new)?;
         }
         if fs::metadata(&new)?.len() < 1_000_000 {
             return Err("the download looks incomplete".into());
@@ -104,9 +105,9 @@ pub fn install() -> Res<()> {
         // A running program can be renamed but not overwritten (on Windows), so
         // move it aside, put the new one in place, and undo that if it fails.
         let _ = fs::remove_file(&old);
-        fs::rename(&exe, &old)?;
-        if let Err(e) = fs::rename(&new, &exe) {
-            let _ = fs::rename(&old, &exe);
+        rename_patiently(&exe, &old)?;
+        if let Err(e) = rename_patiently(&new, &exe) {
+            let _ = rename_patiently(&old, &exe);
             return Err(e.into());
         }
         Ok(())
@@ -124,9 +125,12 @@ pub fn cleanup_after_update() {
     }
 }
 
+/// Tells a new copy that the one starting it is about to end.
+pub const RELAUNCHED: &str = "--relaunched";
+
 /// Starts the (possibly just updated) program again.
 pub fn relaunch() -> Res<()> {
-    std::process::Command::new(exe_path()?).spawn()?;
+    std::process::Command::new(exe_path()?).arg(RELAUNCHED).spawn()?;
     Ok(())
 }
 

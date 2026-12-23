@@ -1,4 +1,4 @@
-import { LineEdit, ComboBox, ScrollView, CheckBox, TextEdit, Palette } from "std-widgets.slint";
+import { ListView, LineEdit, CheckBox, Palette } from "std-widgets.slint";
 
 export struct Job {
     id: int,
@@ -10,7 +10,8 @@ export struct Job {
     has-file: bool,   // a finished download whose file(s) can be deleted
     thumb: image,     // the video's picture, once fetched
     has-thumb: bool,
-    can-retry: bool,  // a failed download that can be tried again
+    cancelled: bool,
+    can-retry: bool,  // a failed or cancelled download that can be tried again
     detail: string,   // the full error text of a failed download
 }
 
@@ -73,6 +74,12 @@ component TipArea inherits TouchArea {
             Tip.text = self.tip;
         } else if (Tip.text == self.tip) {
             Tip.text = "";
+        }
+    }
+    // The thing pointed at means something else now (or nothing).
+    changed tip => {
+        if (self.has-hover && Tip.text != "") {
+            Tip.text = self.tip;
         }
     }
     changed pressed => {
@@ -349,7 +356,7 @@ component JobCard inherits Rectangle {
                     tip: "Try again";
                     flat: true;
                     size: 30px;
-                    shown: root.job.failed && root.job.can-retry && !root.job.active;
+                    shown: root.job.can-retry && !root.job.active;
                     clicked => { root.retry(); }
                 }
             }
@@ -453,7 +460,12 @@ component QualityChip inherits Rectangle {
                     }
                     more := TouchArea {
                         mouse-cursor: pointer;
-                        clicked => { root.toggle-expand(); }
+                        // Opened again right away, now with the other list.
+                        clicked => {
+                            root.toggle-expand();
+                            menu.close();
+                            menu.show();
+                        }
                     }
                 }
             }
@@ -466,8 +478,9 @@ export component AppWindow inherits Window {
     preferred-width: 440px;
     preferred-height: 500px;
     min-width: root.mini ? 320px : 360px;
-    // Tall enough that the status line at the bottom is never cut off.
-    min-height: root.mini ? 110px : (root.show-settings ? 480px : 340px);
+    // Tall enough that the status line at the bottom is never cut off, also
+    // with the settings or the update reminder open (the list gives way then).
+    min-height: root.mini ? 110px : (root.show-settings && root.update-text != "" ? 430px : 340px);
     background: Theme.bg;
     always-on-top: root.on-top || root.mini;
     icon: @image-url("../assets/icon.png");
@@ -491,12 +504,20 @@ export component AppWindow inherits Window {
     property <bool> from-clipboard: root.url == "" && root.clipboard-label != "";
     property <bool> can-download: root.url != "" || root.clipboard-label != "";
 
+    callback clipboard-moved() -> bool;   // anything copied since it was last asked?
+    property <bool> clip-flip;
+    // Leaves `clip` with a text it didn't have before: only then does it let go
+    // of the copies it keeps for "undo", which would pile up otherwise.
+    function empty-clip() {
+        root.clip-flip = !root.clip-flip;
+        clip.text = root.clip-flip ? " " : "";
+    }
     function check-clipboard() {
         clip.text = "";
         clip.select-all();
         clip.paste();
         root.clipboard-checked(clip.text);
-        clip.text = "";
+        root.empty-clip();
     }
     in property <bool> window-hidden;   // hidden in the tray or menu bar
     Timer {
@@ -504,7 +525,11 @@ export component AppWindow inherits Window {
         // Not while nothing would show the answer: hidden in the tray, or in
         // mini mode where only Grab from browser is offered.
         running: root.url == "" && !root.window-hidden && !(root.mini && root.grab-supported);
-        triggered => { root.check-clipboard(); }
+        triggered => {
+            if (root.clipboard-moved()) {
+                root.check-clipboard();
+            }
+        }
     }
 
     function download-now() {
@@ -518,9 +543,8 @@ export component AppWindow inherits Window {
         clip.text = "";
         clip.select-all();
         clip.paste();
-        root.url = clip.text;
-        clip.text = "";
-        root.download();
+        root.download-copied(clip.text);
+        root.empty-clip();
     }
     in property <[string]> qualities;
     in-out property <int> quality-index;
@@ -536,17 +560,24 @@ export component AppWindow inherits Window {
     in property <string> status: "Starting…";
     in property <bool> status-ok: true;
     in property <[Job]> jobs;
+    in property <int> jobs-started;   // goes up with every new download
 
     // "Grab from browser" exists on Windows and macOS only.
     in property <bool> grab-supported;
     in property <bool> grab-ready;   // the browser is on a page that can be grabbed
     callback grab();
+    callback grabbed(string, string);   // the page's address, or what went wrong
 
     // Mini mode: a small always-on-top strip.
     in property <bool> mini;
     // The thing a label was pointing at may be gone after these.
     changed mini => { Tip.text = ""; }
-    changed dialog-visible => { Tip.text = ""; }
+    changed dialog-visible => {
+        Tip.text = "";
+        if (!root.dialog-visible) {
+            keyboard.focus();
+        }
+    }
     in property <string> mini-status: "Ready";
     in property <float> mini-progress;
     in property <bool> mini-failed;   // everything has stopped and something failed
@@ -592,8 +623,12 @@ export component AppWindow inherits Window {
     in property <string> dialog-secondary;   // empty = hidden
     in property <string> dialog-check-label; // empty = no tick box
     in-out property <bool> dialog-checked;
+    in property <bool> dialog-by-itself;     // not the answer to something just pressed
 
     callback download();
+    callback download-copied(string);
+    callback opened-again(string);
+    callback folder-chosen(string);
     callback browse();
     callback open-folder();
     callback job-action(int);
@@ -621,7 +656,13 @@ export component AppWindow inherits Window {
                         root.start-drag();
                     }
                 }
-                double-clicked => { root.toggle-maximize(); }
+                double-clicked => {
+                    if (root.mini) {
+                        root.toggle-mini();
+                    } else {
+                        root.toggle-maximize();
+                    }
+                }
             }
             HorizontalLayout {
                 padding-left: root.mac-titlebar ? 80px : 14px;
@@ -793,7 +834,14 @@ export component AppWindow inherits Window {
                 spacing: 0px;
                 HorizontalLayout {
                     spacing: 8px;
-                    LineEdit {
+                    property <int> paste-requests: root.paste-requests;
+                    changed paste-requests => {
+                        link-box.focus();
+                        link-box.paste();
+                    }
+                    link-box := LineEdit {
+                        // (not behind a question, where Tab would lead to it)
+                        enabled: !root.dialog-visible;
                         horizontal-stretch: 1;
                         height: 34px;
                         placeholder-text: "Paste a link, or several";
@@ -879,7 +927,7 @@ export component AppWindow inherits Window {
                                     spacing: 10px;
                                     Caption { text: "Sign in"; width: 62px; vertical-alignment: center; }
                                     CheckBox {
-                                        text: "Use my browser login when a video needs it";
+                                        text: "Use my browser login if needed";
                                         checked <=> root.sign-in-on;
                                         toggled => {
                                             root.browser-index = self.checked ? 0 : 1;
@@ -975,7 +1023,8 @@ export component AppWindow inherits Window {
             // Downloads list / empty state
             Rectangle {
                 vertical-stretch: 1;
-                min-height: 70px;
+                min-height: root.show-settings || root.update-text != "" ? 0px : 70px;
+                clip: true;
                 if root.jobs.length == 0: VerticalLayout {
                     alignment: center;
                     spacing: 4px;
@@ -996,12 +1045,18 @@ export component AppWindow inherits Window {
                         wrap: word-wrap;
                     }
                 }
-                if root.jobs.length > 0: ScrollView {
-                    VerticalLayout {
-                        alignment: start;
-                        spacing: 8px;
-                        padding-right: 4px;
-                        for job in root.jobs: JobCard {
+                if root.jobs.length > 0: ListView {
+                    property <int> started: root.jobs-started;
+                    // A new download comes in at the top: show it.
+                    changed started => { self.content-y = 0px; }
+                    // The row under the pointer has moved away.
+                    changed content-y => { Tip.text = ""; }
+                    for job in root.jobs: Rectangle {
+                        height: 72px;
+                        JobCard {
+                            y: 0px;
+                            width: parent.width - 4px;
+                            x: 0px;
                             job: job;
                             action => { root.job-action(job.id); }
                             play => { root.job-play(job.id); }
@@ -1023,6 +1078,7 @@ export component AppWindow inherits Window {
                     color: root.status-ok ? Theme.muted : Theme.err;
                     font-size: 11px;
                     vertical-alignment: center;
+                    wrap: word-wrap;
                     overflow: elide;
                 }
             }
@@ -1037,6 +1093,24 @@ export component AppWindow inherits Window {
         height: 0px;
         opacity: 0;
         single-line: false;
+        enabled: false;   // (so that the Tab key can't end up in it)
+    }
+
+    property <int> paste-requests;
+    // Has the keyboard when nothing else does, so that Ctrl+V works right away.
+    keyboard := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if (event.modifiers.control && (event.text == "v" || event.text == "V") && !root.mini && !root.dialog-visible) {
+                root.paste-requests += 1;
+                return accept;
+            }
+            reject
+        }
     }
 
     // Thin outline plus resize grips, since there is no system window frame.
@@ -1077,6 +1151,35 @@ export component AppWindow inherits Window {
     if root.dialog-visible: Rectangle {
         background: #000000a0;
         TouchArea { }   // swallow clicks behind the dialog
+        // The window can still be moved and closed.
+        if root.custom-frame: TouchArea {
+            x: 0px;
+            y: 0px;
+            height: 34px;
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                    root.start-drag();
+                }
+            }
+        }
+        if root.custom-frame: IconBtn {
+            x: root.width - 8px - self.width;
+            y: 4px;
+            tip: "Close";
+            icon: Icons.cross;
+            flat: true;
+            danger: true;
+            size: 26px;
+            clicked => { root.close-window(); }
+        }
+        // A question that comes up by itself may do so while the user is typing:
+        // for a moment, Enter was not meant for it.
+        property <bool> settled: !root.dialog-by-itself;
+        Timer {
+            interval: 1s;
+            running: !parent.settled;
+            triggered => { parent.settled = true; }
+        }
         keys := FocusScope {
             init => { self.focus(); }
             key-pressed(event) => {
@@ -1085,7 +1188,13 @@ export component AppWindow inherits Window {
                     return accept;
                 }
                 if (event.text == Key.Return) {
-                    root.dialog-result(root.dialog-primary != "" ? 1 : 0);
+                    // (nor is a key still held down from before)
+                    if (!event.repeat && parent.settled) {
+                        root.dialog-result(root.dialog-primary != "" ? 1 : 0);
+                    }
+                    return accept;
+                }
+                if (event.text == Key.Tab || event.text == Key.Backtab) {
                     return accept;
                 }
                 reject
@@ -1093,7 +1202,7 @@ export component AppWindow inherits Window {
         }
         Rectangle {
             width: min(parent.width - 48px, 420px);
-            height: dlg.preferred-height;
+            height: min(dlg.preferred-height, root.height - 48px);
             border-radius: 16px;
             background: Theme.card;
             border-width: 1px;
@@ -1110,11 +1219,20 @@ export component AppWindow inherits Window {
                     font-weight: 700;
                     wrap: word-wrap;
                 }
-                if root.dialog-text != "": Text {
-                    text: root.dialog-text;
-                    color: Theme.muted;
-                    font-size: 13px;
-                    wrap: word-wrap;
+                // Scrolls when it is too long for the window; the buttons stay.
+                if root.dialog-text != "": Flickable {
+                    min-height: min(long-text.preferred-height, 40px);
+                    preferred-height: long-text.preferred-height;
+                    max-height: long-text.preferred-height;
+                    content-width: self.width;
+                    content-height: long-text.preferred-height;
+                    long-text := Text {
+                        width: parent.width;
+                        text: root.dialog-text;
+                        color: Theme.muted;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
                 }
                 if root.dialog-check-label != "": CheckBox {
                     text: root.dialog-check-label;

@@ -87,7 +87,8 @@ download a channel on its own so the app can ask first.
 
 **Playlists:** a playlist link asks "Download this whole playlist?" first. A
 link to one video inside a playlist asks whether you want the whole playlist
-or just that video. A playlist is saved into its own folder, named after the
+or just that video. Videos in it that are private or gone are skipped; the
+finished row says how many. A playlist is saved into its own folder, named after the
 playlist, inside your save folder.
 
 ### What the icons do
@@ -103,9 +104,9 @@ Rest the pointer on any icon and a small label says what it does.
 | Beside the link bar | Sliders | Opens settings |
 | On a finished download | Its picture | Plays the file |
 | On a finished download | Folder | Shows the file in its folder |
-| On a failed download | Round arrow | Tries it again. Clicking the red message shows the full error |
+| On a failed or cancelled download | Round arrow | Tries it again, with the save folder and Sign in as they are now. Clicking a red message shows the full error |
 | On a finished download | Cross | Removes it from the list. It asks first, with a tick box to also delete the file. That delete is permanent: the file does not go to the recycle bin |
-| On a running download | Square | Cancels it |
+| On a running download | Square | Cancels it and deletes its unfinished files |
 | Top of the list | Lines with a cross | Clears the list after asking (keeps the files) |
 
 A finished download shows what was saved and how big it is, for example
@@ -117,7 +118,8 @@ A finished download shows what was saved and how big it is, for example
   offers a short list: *Premium* (marked "sign-in required"), *Best*, *Medium*
   (1080p) and *Low* (480p). **All resolutions…** at the bottom of the list
   switches to every resolution from 360p to 4K. A video that doesn't have the
-  chosen resolution gets the best it offers below that.
+  chosen resolution gets the best it offers below that. For a vertical video,
+  such as a Short, 1080p means 1080x1920.
 - **Premium** takes the highest resolution and, where YouTube has one, the
   sharper version it keeps for Premium members. It requires being signed in to
   a YouTube Premium account in your browser. If the app finds no such login it
@@ -132,6 +134,8 @@ A finished download shows what was saved and how big it is, for example
   turn Sign in on and retry. While it is on, the app retries such videos by
   itself using the site logins saved in the browsers on your computer, your
   default browser first.
+  For YouTube this needs a helper program, [Deno](https://deno.com), which the
+  app downloads once (about 40 MB) the first time a login is used.
 
 ### Good to know
 
@@ -156,6 +160,10 @@ A finished download shows what was saved and how big it is, for example
   time: one notice once everything has finished, not one per download.
 - **The window comes back as you left it:** same size, same place, and in mini
   mode if that was on.
+- **Closing with downloads running** stops them. They are still in the list the
+  next time, and the round arrow goes on where each one stopped.
+- **Only one copy runs at a time.** Starting the app again brings the one that is
+  already running to the front.
 - **Hiding instead of closing.** On Windows, the minimize button hides the app
   to the system tray; click the tray icon to bring it back, and close still
   quits. On macOS, the red close button hides the app to an icon in the menu
@@ -178,7 +186,7 @@ A finished download shows what was saved and how big it is, for example
 | | Windows | macOS | Linux |
 |---|---|---|---|
 | Downloads (default) | `Videos\YouTube` | `~/Movies/YouTube` | `~/Videos/YouTube` |
-| yt-dlp, ffmpeg, settings, downloads list and its pictures, log | `%LOCALAPPDATA%\YtDownloader` | `~/Library/Application Support/YtDownloader` | `~/.local/share/YtDownloader` |
+| yt-dlp, ffmpeg, Deno, settings, downloads list and its pictures, log | `%LOCALAPPDATA%\YtDownloader` | `~/Library/Application Support/YtDownloader` | `~/.local/share/YtDownloader` |
 
 ## Uninstalling
 

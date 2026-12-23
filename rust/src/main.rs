@@ -1,25 +1,32 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod browser;
+mod instance;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod mac;
+mod progress;
+mod store;
 mod tools;
 #[cfg(any(windows, target_os = "macos"))]
 mod tray;
 mod uninstall;
 mod updates;
 #[cfg(windows)]
+mod win;
+#[cfg(windows)]
 mod winnotify;
 
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -32,6 +39,8 @@ const INFO_PREFIX: &str = "YTDL_INFO::";
 const FILE_PREFIX: &str = "YTDL_FILE::";
 const THUMB_PREFIX: &str = "YTDL_THUMB::";
 const HEIGHT_PREFIX: &str = "YTDL_HEIGHT::";
+const FORMATS_PREFIX: &str = "YTDL_FORMATS::";
+const TARGET_PREFIX: &str = "YTDL_TARGET::";
 
 /// (label, video height or "" for best, audio format or "", MP3 bitrate or "",
 /// whether this is the higher-bitrate 1080p that YouTube gives Premium members).
@@ -190,16 +199,17 @@ fn load_settings() -> Settings {
         .unwrap_or_default()
 }
 
+fn write_settings(s: &Settings) {
+    if let Ok(json) = serde_json::to_string_pretty(s) {
+        if let Err(e) = store::write(&settings_path(), json.as_bytes()) {
+            log_line(&format!("Couldn't save the settings: {e}"));
+        }
+    }
+}
+
 fn save_settings(ui: &AppWindow) {
-    // The window's place and size are written separately, when the app closes.
-    let old = load_settings();
-    let s = Settings {
-        win_w: old.win_w,
-        win_h: old.win_h,
-        win_x: old.win_x,
-        win_y: old.win_y,
-        mini: old.mini,
-        tray_told: old.tray_told,
+    // The rest (the window's place and size, and so on) is kept as it is.
+    write_settings(&Settings {
         save_dir: Some(ui.get_save_dir().to_string()),
         quality: Some(ui.get_video_quality().max(0) as usize),
         audio_quality: Some(ui.get_audio_quality().max(0) as usize),
@@ -208,32 +218,62 @@ fn save_settings(ui: &AppWindow) {
         defaults_version: Some(1),
         more_qualities: Some(ui.get_show_all_qualities()),
         on_top: Some(ui.get_on_top()),
-    };
-    let _ = std::fs::create_dir_all(tools::app_dir());
-    if let Ok(json) = serde_json::to_string_pretty(&s) {
-        let _ = std::fs::write(settings_path(), json);
+        ..load_settings()
+    });
+}
+
+const DEFAULT_SIZE: slint::LogicalSize = slint::LogicalSize { width: 440.0, height: 500.0 };
+const STRIP_WIDTH: f32 = 360.0;
+
+/// Notes the size of the full window while it has one of its own: not while it
+/// is maximized, minimized or shrunk to the mini strip. (Just after leaving
+/// mini mode the strip's size is still reported; it is too low to be real.)
+fn note_normal_size(ui: &AppWindow, normal: &Cell<slint::LogicalSize>) {
+    let window = ui.window();
+    if ui.get_mini() || window.is_maximized() || window.is_minimized() {
+        return;
+    }
+    let size = window.size().to_logical(window.scale_factor());
+    if size.width >= 300.0 && size.height >= 300.0 {
+        normal.set(size);
     }
 }
 
-/// Remembers the window for next time. `full_size` is the full window's size
-/// while it is shrunk to mini mode.
-fn save_window(ui: &AppWindow, full_size: Option<slint::LogicalSize>) {
+/// Remembers the window for next time, if anything about it has changed.
+fn save_window(ui: &AppWindow, normal: &Cell<slint::LogicalSize>) {
+    note_normal_size(ui, normal);
     let window = ui.window();
     let mut s = load_settings();
-    let mini = ui.get_mini();
-    let size = if mini { full_size } else { Some(window.size().to_logical(window.scale_factor())) };
-    // A maximized window's size isn't one to come back to.
-    if let Some(size) = size.filter(|_| mini || !window.is_maximized()) {
-        s.win_w = Some(size.width);
-        s.win_h = Some(size.height);
+    let before = (s.win_w, s.win_h, s.win_x, s.win_y, s.mini);
+    s.win_w = Some(normal.get().width);
+    s.win_h = Some(normal.get().height);
+    // Where a maximized or minimized window is says nothing about its usual place.
+    if !window.is_maximized() && !window.is_minimized() {
+        let position = window.position();
+        s.win_x = Some(position.x);
+        s.win_y = Some(position.y);
     }
-    let position = window.position();
-    s.win_x = Some(position.x);
-    s.win_y = Some(position.y);
-    s.mini = Some(mini);
-    if let Ok(json) = serde_json::to_string_pretty(&s) {
-        let _ = std::fs::write(settings_path(), json);
+    s.mini = Some(ui.get_mini());
+    if before != (s.win_w, s.win_h, s.win_x, s.win_y, s.mini) {
+        write_settings(&s);
     }
+}
+
+/// Moves the window so that all of it, at its coming size, is on the screen it
+/// is on. Leaves room for a taskbar at the bottom.
+fn keep_on_screen(ui: &AppWindow, coming: slint::LogicalSize) {
+    let size = coming.to_physical(ui.window().scale_factor());
+    ui.window().with_winit_window(|w| {
+        let Some(screen) = w.current_monitor().or_else(|| w.primary_monitor()) else { return };
+        let Ok(at) = w.outer_position() else { return };
+        let (from, room) = (screen.position(), screen.size());
+        let fit = |at: i32, size: u32, from: i32, room: u32| at.min(from + room as i32 - size as i32).max(from);
+        let x = fit(at.x, size.width, from.x, room.width);
+        let y = fit(at.y, size.height, from.y, room.height.saturating_sub((48.0 * w.scale_factor()) as u32));
+        if (x, y) != (at.x, at.y) {
+            w.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+        }
+    });
 }
 
 /// The end of a folder path, which is the part that tells folders apart.
@@ -264,7 +304,8 @@ fn size_text(bytes: u64) -> String {
 }
 
 /// What a finished row says: what was saved and how big it is.
-fn done_text(req: &Request, height: Option<&str>, files: &[PathBuf], note: Option<String>) -> String {
+/// `missing` tells of the videos of a playlist that couldn't be had.
+fn done_text(req: &Request, height: Option<&str>, files: &[PathBuf], note: Option<String>, missing: Option<String>) -> String {
     let mut parts: Vec<String> = Vec::new();
     parts.extend(note);
     if files.len() > 1 {
@@ -278,6 +319,7 @@ fn done_text(req: &Request, height: Option<&str>, files: &[PathBuf], note: Optio
             _ => {}
         }
     }
+    parts.extend(missing);
     let bytes: u64 = files.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum();
     if bytes > 0 {
         parts.push(size_text(bytes));
@@ -337,11 +379,29 @@ struct Request {
     auto_sign_in: bool,
 }
 
+/// Who may download now: the jobs waiting get their turn in the order they were
+/// started, which is the order of their ids.
+struct Turns {
+    free: usize,
+    waiting: BTreeSet<i32>,
+}
+
 /// State shared between the window and the download threads.
 struct Shared {
     setup_done: (Mutex<bool>, Condvar),
-    free_slots: (Mutex<usize>, Condvar),
+    turns: (Mutex<Turns>, Condvar),
     max_parallel: usize,
+    /// The app is closing: everything still going stops, and nothing new starts.
+    quitting: AtomicBool,
+    /// Jobs running or waiting, so that they aren't lost when the app closes
+    /// and the same download isn't started twice.
+    active: Mutex<HashMap<i32, Request>>,
+    /// Where each job is writing, for clearing up what a cancelled one leaves.
+    targets: Mutex<HashMap<i32, PathBuf>>,
+    /// Under which name (see `request_key`) each job was put in `taken`.
+    keys: Mutex<HashMap<i32, String>>,
+    /// Set and signalled to have the upkeep of yt-dlp done now (see `start_setup`).
+    upkeep: (Mutex<bool>, Condvar),
     cancelled: Mutex<HashSet<i32>>,
     running: Mutex<HashMap<i32, u32>>, // job id -> process id
     files: Mutex<HashMap<i32, Vec<PathBuf>>>, // job id -> files it saved
@@ -350,6 +410,8 @@ struct Shared {
     premium_blocked: Mutex<HashMap<i32, (Request, PremiumBlock, Vec<String>)>>,
     /// Extra words for the "Done" line, e.g. which quality was actually obtained.
     notes: Mutex<HashMap<i32, String>>,
+    /// The same for a playlist of which some videos couldn't be downloaded.
+    missing: Mutex<HashMap<i32, String>>,
     /// Downloads that failed because the site wanted a login, kept so they can be retried.
     /// Value: the request, and the browsers whose logins were already tried.
     needs_sign_in: Mutex<HashMap<i32, (Request, Vec<String>)>>,
@@ -364,11 +426,13 @@ struct Shared {
     unseen: Mutex<(usize, usize, String)>,
     /// The video page the browser is on, while Grab from browser is lit for it.
     browser_url: Mutex<Option<String>>,
-    /// The new links on the clipboard that the Download button is offering.
+    /// Every link on the clipboard when it was last looked at.
+    clip_links: Mutex<Vec<String>>,
+    /// Those of them that are new, which the Download button is offering.
     clip_urls: Mutex<Vec<String>>,
     /// Kept up to date by the browser check, which pauses while this is set.
     minimized: AtomicBool,
-    /// Failed downloads, kept so they can be retried.
+    /// Failed and cancelled downloads, kept so they can be tried again.
     failed_requests: Mutex<HashMap<i32, Request>>,
     /// Links already taken in this session (see `request_key`), so the Download
     /// button doesn't keep offering a link that is still on the clipboard.
@@ -381,26 +445,98 @@ struct Shared {
 
 impl Shared {
     fn is_cancelled(&self, id: i32) -> bool {
-        self.cancelled.lock().unwrap().contains(&id)
+        self.quitting.load(Ordering::SeqCst) || self.cancelled.lock().unwrap().contains(&id)
+    }
+
+    /// Whether the very same download is already running or waiting.
+    fn is_active(&self, req: &Request) -> bool {
+        let key = request_key(&req.url, req);
+        self.active.lock().unwrap().values().any(|r| r.playlist == req.playlist && request_key(&r.url, r) == key)
+    }
+
+    /// Takes a job out of the queue, whether or not it got its turn.
+    fn leave_queue(&self, id: i32) {
+        let (lock, cv) = &self.turns;
+        if lock.lock().unwrap().waiting.remove(&id) {
+            cv.notify_all();
+        }
+    }
+
+    fn setup_finished(&self) -> bool {
+        *self.setup_done.0.lock().unwrap()
+    }
+
+    fn ask_for_upkeep(&self) {
+        let (lock, cv) = &self.upkeep;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
     }
 }
 
-fn kill_tree(pid: u32) {
+/// A turn to download, given back when it goes out of scope.
+struct Turn<'a>(&'a Shared);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let (lock, cv) = &self.0.turns;
+        lock.lock().unwrap().free += 1;
+        cv.notify_all();
+    }
+}
+
+/// Stops programs together with everything they started. On Windows this waits
+/// until they are gone, which takes a moment: not for the window's thread.
+fn kill_trees(pids: &[u32]) {
+    if pids.is_empty() {
+        return;
+    }
     #[cfg(unix)]
-    unsafe {
+    for &pid in pids {
         // The child leads its own process group, so this also stops ffmpeg.
-        libc::kill(-(pid as i32), libc::SIGTERM);
+        unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
+        let mut cmd = Command::new(win::system_program("taskkill.exe"));
+        for pid in pids {
+            cmd.args(["/PID", &pid.to_string()]);
+        }
+        let _ = cmd
+            .args(["/T", "/F"])
             .creation_flags(0x0800_0000)
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
     }
+}
+
+/// Starts a program without a window, and such that it can be stopped together
+/// with whatever it starts itself.
+fn spawn_quietly(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // no console window
+    }
+    cmd.stdin(Stdio::null()).spawn()
+}
+
+/// Opens a file, folder or web page with whatever the system uses for it. On a
+/// thread of its own: starting another program can take a while.
+fn open_elsewhere(target: impl Into<std::ffi::OsString>) {
+    let target = target.into();
+    std::thread::spawn(move || {
+        if let Err(e) = open::that_detached(&target) {
+            log_line(&format!("Couldn't open {}: {e}", target.to_string_lossy()));
+        }
+    });
 }
 
 fn url_has_playlist(url: &str) -> bool {
@@ -416,7 +552,7 @@ fn url_is_playlist_only(url: &str) -> bool {
 
 /// The Download button's words for a piece of text; empty when it holds no link.
 fn download_label(text: &str, audio: bool) -> String {
-    let urls = extract_urls(text);
+    let urls = extract_typed_urls(text);
     match urls.as_slice() {
         [] => String::new(),
         [url] if url_is_youtube_channel(url) => "Download channel".into(),
@@ -445,8 +581,9 @@ fn clipboard_label(urls: &[String], compact: bool) -> String {
 
 /// YouTube offers every picture in several sizes; a small JPEG is plenty for a row.
 fn small_thumbnail(url: &str) -> String {
-    let re = Regex::new(r"^https://i\d*\.ytimg\.com/vi(?:_webp)?/([\w-]{6,20})/").unwrap();
-    match re.captures(url) {
+    static YOUTUBE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^https://i\d*\.ytimg\.com/vi(?:_webp)?/([\w-]{6,20})/").unwrap());
+    match YOUTUBE.captures(url) {
         Some(c) => format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", &c[1]),
         None => url.to_string(),
     }
@@ -487,20 +624,23 @@ fn fetch_thumbnail(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, url: &
             let _ = std::fs::remove_file(&path);
             return;
         }
-        let _ = weak.upgrade_in_event_loop(move |ui| match slint::Image::load_from_path(&path) {
-            Ok(image) => {
-                shared.thumbs.lock().unwrap().insert(id, path);
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            let mut shown = false;
+            if let Ok(image) = slint::Image::load_from_path(&path) {
                 with_jobs(&ui, |jobs| {
-                    if let Some(row) = (0..jobs.row_count()).find(|&i| jobs.row_data(i).map(|j| j.id) == Some(id)) {
-                        let mut job = jobs.row_data(row).unwrap();
+                    // (the row may have been removed in the meantime)
+                    if let Some((row, mut job)) = job_row(jobs, id) {
                         job.thumb = image;
                         job.has_thumb = true;
                         jobs.set_row_data(row, job);
+                        shown = true;
                     }
                 });
-                save_history(&ui, &shared);
             }
-            Err(_) => {
+            if shown {
+                shared.thumbs.lock().unwrap().insert(id, path);
+                save_soon(&ui, &shared);
+            } else {
                 let _ = std::fs::remove_file(&path);
             }
         });
@@ -521,6 +661,11 @@ struct HistoryEntry {
     /// What a failed download was asked to do, so it can be tried again later.
     #[serde(default)]
     retry: Option<Request>,
+    #[serde(default)]
+    cancelled: bool,
+    /// Where an unfinished download was writing.
+    #[serde(default)]
+    target: Option<PathBuf>,
 }
 
 const HISTORY_LIMIT: usize = 200;
@@ -529,40 +674,75 @@ fn history_path() -> PathBuf {
     tools::app_dir().join("history.json")
 }
 
-/// Writes the finished rows of the list to disk, so they are there next time.
+thread_local! {
+    static SAVE_TIMER: slint::Timer = slint::Timer::default();
+}
+
+/// Writes the list to disk in a moment, so that a burst of changes (twenty
+/// links started at once, say) is written once.
+fn save_soon(ui: &AppWindow, shared: &Arc<Shared>) {
+    SAVE_TIMER.with(|timer| {
+        if timer.running() {
+            return;
+        }
+        let (weak, shared) = (ui.as_weak(), shared.clone());
+        timer.start(slint::TimerMode::SingleShot, Duration::from_millis(400), move || {
+            if let Some(ui) = weak.upgrade() {
+                save_history(&ui, &shared);
+            }
+        });
+    });
+}
+
+/// Writes the list to disk, so it is there next time. Downloads still running
+/// or waiting are written as stopped: if they are still in this state when the
+/// file is read, the app was closed before they were done.
 fn save_history(ui: &AppWindow, shared: &Shared) {
     let files = shared.files.lock().unwrap();
     let thumbs = shared.thumbs.lock().unwrap();
     let failed = shared.failed_requests.lock().unwrap();
+    let active = shared.active.lock().unwrap();
+    let targets = shared.targets.lock().unwrap();
     let mut entries: Vec<HistoryEntry> = Vec::new();
     with_jobs(ui, |jobs| {
         entries = jobs
             .iter()
-            .filter(|j| !j.active)
             .take(HISTORY_LIMIT)
             .map(|j| HistoryEntry {
                 title: j.title.to_string(),
-                status: j.status.to_string(),
-                failed: j.failed,
+                status: if j.active { "Stopped when the app closed".into() } else { j.status.to_string() },
+                failed: j.failed || j.active,
                 files: files.get(&j.id).cloned().unwrap_or_default(),
                 thumb: thumbs.get(&j.id).cloned(),
                 detail: j.detail.to_string(),
-                retry: failed.get(&j.id).cloned(),
+                retry: if j.active { active.get(&j.id) } else { failed.get(&j.id) }.cloned(),
+                cancelled: j.cancelled,
+                target: targets.get(&j.id).cloned(),
             })
             .collect();
     });
-    let _ = std::fs::create_dir_all(tools::app_dir());
     if let Ok(json) = serde_json::to_string(&entries) {
-        let _ = std::fs::write(history_path(), json);
+        if let Err(e) = store::write(&history_path(), json.as_bytes()) {
+            log_line(&format!("Couldn't save the downloads list: {e}"));
+        }
     }
 }
 
 /// Puts the remembered downloads back in the list. Returns the highest id used.
 fn load_history(ui: &AppWindow, shared: &Shared) -> i32 {
-    let entries: Vec<HistoryEntry> = std::fs::read_to_string(history_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let entries: Vec<HistoryEntry> = match std::fs::read(history_path()) {
+        Err(_) => Vec::new(),
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(entries) => entries,
+            Err(e) => {
+                // Unreadable: put it aside instead of writing over it, and
+                // leave the pictures alone.
+                log_line(&format!("The downloads list couldn't be read: {e}"));
+                let _ = std::fs::rename(history_path(), tools::app_dir().join("history.bad.json"));
+                return 0;
+            }
+        },
+    };
     let mut id = 0;
     let mut kept: HashSet<PathBuf> = HashSet::new();
     with_jobs(ui, |jobs| {
@@ -577,18 +757,22 @@ fn load_history(ui: &AppWindow, shared: &Shared) -> i32 {
                 id,
                 title: entry.title.into(),
                 status: entry.status.into(),
-                progress: if entry.failed { 0.0 } else { 1.0 },
+                progress: if entry.failed || entry.cancelled { 0.0 } else { 1.0 },
                 active: false,
                 failed: entry.failed,
+                cancelled: entry.cancelled,
                 has_file: !entry.files.is_empty(),
                 has_thumb: image.is_some(),
                 thumb: image.unwrap_or_default(),
-                can_retry: entry.failed && entry.retry.is_some(),
+                can_retry: entry.retry.is_some(),
                 detail: entry.detail.into(),
             });
             shared.files.lock().unwrap().insert(id, entry.files);
-            if let Some(req) = entry.retry.filter(|_| entry.failed) {
+            if let Some(req) = entry.retry {
                 shared.failed_requests.lock().unwrap().insert(id, req);
+            }
+            if let Some(target) = entry.target {
+                shared.targets.lock().unwrap().insert(id, target);
             }
         }
     });
@@ -606,19 +790,18 @@ fn load_history(ui: &AppWindow, shared: &Shared) -> i32 {
 /// Asks yt-dlp, without downloading anything, whether it finds a video on the
 /// page. Only used for pages on known video sites where the address alone
 /// doesn't settle it (a post that may or may not hold a video, say).
-fn page_has_video(url: &str) -> bool {
+fn page_has_video(shared: &Shared, url: &str) -> bool {
+    /// Its place among the running programs, where jobs are numbered from 1.
+    const PAGE_CHECK: i32 = -1;
     let Some(ytdlp) = tools::ytdlp_path() else { return false };
     let mut cmd = Command::new(ytdlp);
     cmd.args(["--no-warnings", "--simulate", "--flat-playlist", "--playlist-items", "1", "--print", "id", url])
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // no console window
-    }
-    let Ok(mut child) = cmd.spawn() else { return false };
+    let Ok(mut child) = spawn_quietly(&mut cmd) else { return false };
+    shared.running.lock().unwrap().insert(PAGE_CHECK, child.id());
+    let mut found = false;
+    let mut ended = false;
     // Give it a quarter of a minute; a page that takes longer stays unlit.
     for _ in 0..75 {
         match child.try_wait() {
@@ -627,15 +810,38 @@ fn page_has_video(url: &str) -> bool {
                 if let Some(mut stdout) = child.stdout.take() {
                     let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
                 }
-                return status.success() && !out.trim().is_empty();
+                found = status.success() && !out.trim().is_empty();
+                ended = true;
+                break;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(200)),
             Err(_) => break,
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    false
+    if !ended {
+        kill_trees(&[child.id()]);
+        let _ = child.wait();
+    }
+    shared.running.lock().unwrap().remove(&PAGE_CHECK);
+    found
+}
+
+/// Works out what the Download button offers from the clipboard, and with it
+/// whether Grab lights up. A link already downloaded at the current quality
+/// isn't offered again just because it is still on the clipboard.
+fn refresh_offer(ui: &AppWindow, shared: &Shared) {
+    let probe = current_choice(ui);
+    let fresh: Vec<String> = {
+        let taken = shared.taken.lock().unwrap();
+        let links = shared.clip_links.lock().unwrap();
+        links.iter().filter(|u| !taken.contains(&request_key(u, &probe))).cloned().collect()
+    };
+    let label = clipboard_label(&fresh, ui.get_grab_supported());
+    *shared.clip_urls.lock().unwrap() = fresh;
+    if ui.get_clipboard_label() != label.as_str() {
+        ui.set_clipboard_label(label.into());
+    }
+    refresh_grab_light(ui, shared);
 }
 
 /// Lights Grab from browser when the browser is on a video page, unless that
@@ -648,13 +854,31 @@ fn refresh_grab_light(ui: &AppWindow, shared: &Shared) {
     let taken = shared.taken.lock().unwrap();
     let ready = page
         .map(|p| {
-            !taken.contains(&request_key(&p, &current_choice(ui)))
-                && !copied.iter().any(|c| page_id(c) == page_id(&p))
+            let id = page_id(&p);
+            !taken.contains(&request_key(&p, &current_choice(ui))) && !copied.iter().any(|c| page_id(c) == id)
         })
         .unwrap_or(false);
     if ui.get_grab_ready() != ready {
         ui.set_grab_ready(ready);
     }
+}
+
+/// Drops everything kept about jobs whose rows are gone, and deletes what the
+/// unfinished ones among them left in the save folder.
+fn forget_jobs(shared: &Arc<Shared>, ids: Vec<i32>) {
+    for &id in &ids {
+        shared.files.lock().unwrap().remove(&id);
+        shared.failed_requests.lock().unwrap().remove(&id);
+        shared.keys.lock().unwrap().remove(&id);
+        drop_thumbnail(shared, id);
+    }
+    let shared = shared.clone();
+    // Reading a folder can take a while, on a network drive for instance.
+    std::thread::spawn(move || {
+        for id in ids {
+            discard_unfinished(&shared, id);
+        }
+    });
 }
 
 /// Forgets a row's picture, in memory and on disk.
@@ -664,12 +888,42 @@ fn drop_thumbnail(shared: &Shared, id: i32) {
     }
 }
 
+/// Deletes what an unfinished download left in the save folder: the parts it was
+/// made of, never a finished file. `target` is the file it would have become.
+fn discard_unfinished(shared: &Shared, id: i32) {
+    let Some(target) = shared.targets.lock().unwrap().remove(&id) else { return };
+    let stem = |p: &Path| p.with_extension("");
+    // Another download may be writing the same file.
+    if shared.targets.lock().unwrap().values().any(|t| stem(t) == stem(&target)) {
+        return;
+    }
+    let (Some(dir), Some(name)) = (target.parent(), target.file_stem().map(|n| n.to_string_lossy().into_owned())) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if file.strip_prefix(&name).is_some_and(is_leftover) {
+            if let Err(e) = std::fs::remove_file(entry.path()) {
+                log_line(&format!("Couldn't delete the unfinished {file}: {e}"));
+            }
+        }
+    }
+}
+
+/// Whether what follows a video's name marks a file as an unfinished part:
+/// "….mp4.part", "….f137.mp4", "….f140.m4a.part-Frag12", "….temp.mp4", "….mp4.ytdl".
+fn is_leftover(rest: &str) -> bool {
+    static LEFTOVER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:(?:\.f[\w-]+)?\.\w{2,5}\.(?:part|ytdl)(?:-Frag\d+)?(?:\.part)?|\.f[\w-]+\.\w{2,5}|\.temp\.\w{2,5})$").unwrap()
+    });
+    LEFTOVER.is_match(rest)
+}
+
 /// Opens the folder holding `file` with the file selected where the system can do that.
-fn show_in_folder(file: &std::path::Path) {
+fn show_in_folder(file: &Path) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let _ = Command::new("explorer").raw_arg(format!("/select,\"{}\"", file.display())).spawn();
+        let _ = Command::new(win::system_program("explorer.exe")).raw_arg(format!("/select,\"{}\"", file.display())).spawn();
     }
     #[cfg(target_os = "macos")]
     {
@@ -678,7 +932,7 @@ fn show_in_folder(file: &std::path::Path) {
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         if let Some(dir) = file.parent() {
-            let _ = open::that(dir);
+            open_elsewhere(dir);
         }
     }
 }
@@ -699,14 +953,23 @@ fn extract_url(text: &str) -> Option<String> {
 
 /// Every web link in the text, in order, without repeats.
 fn extract_urls(text: &str) -> Vec<String> {
-    let re = Regex::new(r#"https?://[^\s<>"']+"#).unwrap();
-    let mut urls: Vec<String> = Vec::new();
-    for m in re.find_iter(text) {
+    static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://[^\s<>"']+"#).unwrap());
+    let mut seen: HashSet<&str> = HashSet::new();
+    LINK.find_iter(text)
         // Punctuation right after a link belongs to the sentence, not the link.
-        let url = m.as_str().trim_end_matches(|c| matches!(c, ',' | '.' | ';' | ')' | ']')).to_string();
-        if !urls.contains(&url) {
-            urls.push(url);
-        }
+        .map(|m| m.as_str().trim_end_matches([',', '.', ';', ')', ']']))
+        .filter(|url| seen.insert(url))
+        .map(String::from)
+        .collect()
+}
+
+/// The same for the link box, where a single address may also be typed the short
+/// way: "youtu.be/abc". (Not on the clipboard, which holds all sorts of text.)
+fn extract_typed_urls(text: &str) -> Vec<String> {
+    static BARE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:[\w-]+\.)+[a-z]{2,}/\S+$").unwrap());
+    let urls = extract_urls(text);
+    if urls.is_empty() && BARE.is_match(text.trim()) {
+        return extract_urls(&format!("https://{}", text.trim()));
     }
     urls
 }
@@ -722,17 +985,35 @@ fn log_line(line: &str) {
         // Start fresh each launch so the file can't grow without limit.
         Mutex::new(std::fs::File::create(tools::app_dir().join("log.txt")).ok())
     });
+    if store::stopped() {
+        return;
+    }
     if let Some(f) = file.lock().unwrap().as_mut() {
         let _ = writeln!(f, "{line}");
     }
 }
 
-fn append_log(_ui: &AppWindow, line: &str) {
-    log_line(line);
+thread_local! {
+    /// What the status bar says when there is nothing else to say: usually
+    /// nothing, but a lasting problem stays there. Window's thread only.
+    static STANDING: RefCell<(String, bool)> = const { RefCell::new((String::new(), true)) };
 }
 
-fn log_from_thread(_weak: &Weak<AppWindow>, line: String) {
-    log_line(&line);
+/// Back to the standing message, or to an empty status bar.
+fn clear_status(ui: &AppWindow) {
+    STANDING.with_borrow(|(text, ok)| {
+        ui.set_status(text.as_str().into());
+        ui.set_status_ok(*ok);
+    });
+}
+
+/// Sets the message the status bar keeps coming back to (empty for none).
+fn set_standing_status(weak: &Weak<AppWindow>, text: impl Into<String>, ok: bool) {
+    let text = text.into();
+    let _ = weak.upgrade_in_event_loop(move |ui| {
+        STANDING.set((text, ok));
+        clear_status(&ui);
+    });
 }
 
 /// Shows a message in the status bar that clears itself after a few seconds.
@@ -745,8 +1026,7 @@ fn flash_status(ui: &AppWindow, text: &str, ok: bool) {
         if let Some(ui) = weak.upgrade() {
             // Leave it if something else has been written there since.
             if ui.get_status() == text.as_str() {
-                ui.set_status("".into());
-                ui.set_status_ok(true);
+                clear_status(&ui);
             }
         }
     });
@@ -759,11 +1039,23 @@ fn with_jobs(ui: &AppWindow, f: impl FnOnce(&VecModel<Job>)) {
     }
 }
 
+/// The row a job is in, and what it says.
+fn job_row(jobs: &VecModel<Job>, id: i32) -> Option<(usize, Job)> {
+    jobs.iter().enumerate().find(|(_, j)| j.id == id)
+}
+
+fn remove_row(ui: &AppWindow, id: i32) {
+    with_jobs(ui, |jobs| {
+        if let Some((row, _)) = job_row(jobs, id) {
+            jobs.remove(row);
+        }
+    });
+}
+
 fn update_job(weak: &Weak<AppWindow>, id: i32, f: impl FnOnce(&mut Job) + Send + 'static) {
     let _ = weak.upgrade_in_event_loop(move |ui| {
         with_jobs(&ui, |jobs| {
-            if let Some(row) = (0..jobs.row_count()).find(|&i| jobs.row_data(i).map(|j| j.id) == Some(id)) {
-                let mut job = jobs.row_data(row).unwrap();
+            if let Some((row, mut job)) = job_row(jobs, id) {
                 f(&mut job);
                 jobs.set_row_data(row, job);
             }
@@ -775,18 +1067,22 @@ fn update_job(weak: &Weak<AppWindow>, id: i32, f: impl FnOnce(&mut Job) + Send +
 /// One-line overall progress, shown in mini mode.
 fn refresh_summary(ui: &AppWindow) {
     let mut active: Vec<Job> = Vec::new();
-    let mut total = 0;
+    let (mut done, mut failed) = (0, 0);
     with_jobs(ui, |jobs| {
-        total = jobs.row_count();
-        active = jobs.iter().filter(|j| j.active).collect();
+        for job in jobs.iter() {
+            match () {
+                _ if job.active => active.push(job),
+                _ if job.failed => failed += 1,
+                _ if !job.cancelled => done += 1,
+                _ => {}
+            }
+        }
     });
-    let mut failed = 0;
-    with_jobs(ui, |jobs| failed = jobs.iter().filter(|j| !j.active && j.failed).count());
     let (text, progress) = match active.len() {
-        0 if total == 0 => ("Ready".to_string(), 0.0),
-        0 if failed == total => (format!("{failed} failed"), 1.0),
-        0 if failed > 0 => (format!("{} done · {failed} failed", total - failed), 1.0),
-        0 => (format!("{total} done"), 1.0),
+        0 if done + failed == 0 => ("Ready".to_string(), 0.0),
+        0 if done == 0 => (format!("{failed} failed"), 1.0),
+        0 if failed > 0 => (format!("{done} done · {failed} failed"), 1.0),
+        0 => (format!("{done} done"), 1.0),
         // While it downloads, the percentage is shown beside this line, so the
         // title gets the room. Before and after, say what is going on.
         1 if active[0].progress > 0.0 && active[0].progress < 1.0 => (active[0].title.to_string(), active[0].progress),
@@ -805,11 +1101,12 @@ fn refresh_summary(ui: &AppWindow) {
 /// Part of the file name that tells qualities apart, so downloading the same
 /// video again at another quality makes a new file instead of being skipped as
 /// "already downloaded". Video gets its real resolution (" 1080p"), filled in by
-/// yt-dlp and left out when the site doesn't report one; MP3 gets its bitrate.
+/// yt-dlp (see SHORT_SIDE) and left out when the site doesn't report one; MP3
+/// gets its bitrate.
 fn quality_suffix(req: &Request) -> String {
     match req.audio.as_str() {
-        "" if req.premium_name => "%(height& {}p|)s premium".to_string(),
-        "" => "%(height& {}p|)s".to_string(),
+        "" if req.premium_name => "%(short_side,height& {}p|)s premium".to_string(),
+        "" => "%(short_side,height& {}p|)s".to_string(),
         "mp3" if !req.audio_quality.is_empty() => format!(" {}", req.audio_quality.to_lowercase()),
         _ => String::new(),
     }
@@ -817,41 +1114,102 @@ fn quality_suffix(req: &Request) -> String {
 
 const PREMIUM_SORT: &str = "res,fps,source";
 
+/// Resolutions are named after a picture's shorter side: a vertical 1080x1920 is
+/// 1080p too. For those this sets the field `short_side`, before the file is
+/// named; for all others the height is what is wanted already.
+const SHORT_SIDE: &str = r"video:%(aspect_ratio)s/%(width)s:^0\.\d+/(?P<short_side>\d+)$";
+
+fn is_youtube(url: &str) -> bool {
+    let l = url.to_lowercase();
+    let host = l.split_once("://").map(|p| p.1).unwrap_or(&l).split(['/', '?', ':']).next().unwrap_or("");
+    host == "youtu.be" || host == "youtube.com" || host.ends_with(".youtube.com")
+}
+
+/// What yt-dlp needs to be told to use a browser's login.
+fn login_args(browser: &str) -> Vec<String> {
+    let mut args = vec!["--cookies-from-browser".to_string(), browser.to_string()];
+    if let Some(deno) = tools::deno_path() {
+        args.push("--js-runtimes".into());
+        args.push(format!("deno:{}", deno.display()));
+    }
+    args
+}
+
+/// Gets ready for using a login. Signed in, YouTube asks more of yt-dlp than
+/// otherwise, for which it needs a helper program: that is fetched here, the
+/// first time only. Err holds what to tell the user.
+fn prepare_login(weak: &Weak<AppWindow>, shared: &Shared, id: i32, url: &str) -> Result<(), Outcome> {
+    if !is_youtube(url) || tools::deno_path().is_some() {
+        return Ok(());
+    }
+    let (done, wait) = std::sync::mpsc::channel();
+    // (goes on by itself if this download is cancelled: the next one needs it too)
+    std::thread::spawn(move || {
+        let _ = done.send(tools::ensure_deno(&|line| log_line(&line)).map_err(|e| e.to_string()));
+    });
+    loop {
+        match wait.recv_timeout(Duration::from_millis(300)) {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => {
+                log_line(&format!("The sign-in helper couldn't be fetched: {e}"));
+                return Err(Outcome::Failed(
+                    "The helper for signing in couldn't be downloaded: check your internet connection, then retry".into(),
+                ));
+            }
+            Err(_) if shared.is_cancelled(id) => return Err(Outcome::Cancelled),
+            Err(_) => {
+                let progress = *tools::DOWNLOAD_PROGRESS.lock().unwrap();
+                let text = match progress {
+                    Some((_, done, Some(total))) if total > 0 => {
+                        format!("Getting ready to sign in (once): {} of {} MB", done / 1_048_576, total / 1_048_576)
+                    }
+                    _ => "Getting ready to sign in (once)…".to_string(),
+                };
+                update_job(weak, id, move |j| j.status = text.into());
+            }
+        }
+    }
+}
+
 /// Asks yt-dlp which version it would pick for this video with the given browser
 /// login, without downloading, and whether that is a Premium-only one.
-fn premium_offered(req: &Request, browser: &str) -> bool {
+fn premium_offered(shared: &Shared, id: i32, req: &Request, browser: &str) -> bool {
     let Some(ytdlp) = tools::ytdlp_path() else { return false };
-    tools::command_output(
-        &ytdlp.to_string_lossy(),
-        &[
-            "--no-warnings",
-            "--encoding",
-            "utf-8",
-            "--no-playlist",
-            "--skip-download",
-            "-f",
-            "bestvideo*+bestaudio/best",
-            "-S",
-            PREMIUM_SORT,
-            "--print",
-            "%(format_note)s",
-            "--cookies-from-browser",
-            browser,
-            &req.url,
-        ],
-    )
-    .map(|out| out.contains("Premium"))
-    .unwrap_or(false)
+    let mut cmd = Command::new(ytdlp);
+    cmd.args(["--encoding", "utf-8", "--no-playlist", "--skip-download", "-f", "bestvideo*+bestaudio/best"])
+        .args(["-S", PREMIUM_SORT, "--print", "%(format_note)s"])
+        .args(login_args(browser))
+        .arg(&req.url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = spawn_quietly(&mut cmd) else { return false };
+    shared.running.lock().unwrap().insert(id, child.id());
+    if shared.is_cancelled(id) {
+        kill_trees(&[child.id()]);
+    }
+    let mut out = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut out);
+    }
+    let ok = child.wait().is_ok_and(|s| s.success());
+    shared.running.lock().unwrap().remove(&id);
+    ok && String::from_utf8_lossy(&out).contains("Premium")
 }
 
 fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
     let out = PathBuf::from(&req.out_dir);
     let suffix = quality_suffix(req);
-    let template = if req.playlist {
-        out.join("%(playlist_title|)s")
-            .join(format!("%(playlist_index)03d - %(title)s [%(id)s]{suffix}.%(ext)s"))
+    // File names have a limit: in bytes on Linux, where a Chinese or Japanese
+    // character takes three of them, and in characters elsewhere.
+    let (title, folder) = if cfg!(target_os = "linux") {
+        ("%(title).180B", "%(playlist_title|).180B")
     } else {
-        out.join(format!("%(title)s [%(id)s]{suffix}.%(ext)s"))
+        ("%(title).180s", "%(playlist_title|).180s")
+    };
+    let template = if req.playlist {
+        out.join(folder).join(format!("%(playlist_index)03d - {title} [%(id)s]{suffix}.%(ext)s"))
+    } else {
+        out.join(format!("{title} [%(id)s]{suffix}.%(ext)s"))
     };
 
     let format = if req.audio == "m4a" {
@@ -860,16 +1218,17 @@ fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
         "bestaudio/best".to_string()
     } else if ffmpeg.is_none() {
         // Without ffmpeg nothing can be merged, so take a ready-made single file.
-        if req.height.is_empty() { "best".to_string() } else { format!("best[height<={0}]/best", req.height) }
-    } else if req.height.is_empty() {
-        "bestvideo*+bestaudio/best".to_string()
+        "best".to_string()
     } else {
-        format!("bestvideo[height<={0}]+bestaudio/best[height<={0}]/best", req.height)
+        "bestvideo*+bestaudio/best".to_string()
     };
+    // The wanted resolution goes into the order of preference below, not into
+    // the choice of formats: a limit there would compare it with the height,
+    // which for a vertical video is the longer side.
+    let resolution = if req.height.is_empty() { "res".to_string() } else { format!("res:{}", req.height) };
 
     let mut args: Vec<String> = [
         "--newline",
-        "--no-warnings",
         // On Windows, yt-dlp drops every character outside the system code page
         // from piped output unless told to write UTF-8.
         "--encoding",
@@ -889,7 +1248,14 @@ fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
         "--print",
         "before_dl:YTDL_THUMB::%(thumbnail|)s",
         "--print",
-        "before_dl:YTDL_HEIGHT::%(height|)s",
+        "before_dl:YTDL_HEIGHT::%(short_side,height|)s",
+        // Which files it is made of ("137+140"), and where it is being written.
+        "--print",
+        "before_dl:YTDL_FORMATS::%(format_id)s",
+        "--print",
+        "before_dl:YTDL_TARGET::%(filename)s",
+        "--parse-metadata",
+        SHORT_SIDE,
     ]
     .iter()
     .map(|s| s.to_string())
@@ -916,13 +1282,19 @@ fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
         }
         _ if ffmpeg.is_some() => {
             // Prefer H.264/AAC at the chosen resolution: plays smoothly on weak hardware.
-            args.extend(["-S", "res,vcodec:h264,acodec:aac", "--merge-output-format", "mp4"].map(String::from))
+            args.push("-S".into());
+            args.push(format!("{resolution},vcodec:h264,acodec:aac"));
+            args.extend(["--merge-output-format", "mp4"].map(String::from));
         }
-        _ => {}
+        _ => {
+            args.push("-S".into());
+            args.push(resolution);
+        }
     }
-    if let Some(b) = &req.browser {
-        args.push("--cookies-from-browser".into());
-        args.push(b.clone());
+    match &req.browser {
+        // With a login, what yt-dlp warns about is worth having in the log.
+        Some(b) => args.extend(login_args(b)),
+        None => args.push("--no-warnings".into()),
     }
     if let Some(f) = ffmpeg {
         args.push("--ffmpeg-location".into());
@@ -964,6 +1336,9 @@ enum Pending {
 
 enum Outcome {
     Done,
+    /// A playlist of which some videos were saved and some couldn't be had: how
+    /// many, and the last one's error.
+    Partly(usize, String),
     Cancelled,
     Failed(String),
 }
@@ -990,7 +1365,7 @@ fn friendly_error(raw: &str) -> String {
     } else if has(&["http error 429", "too many requests"]) {
         "The site is limiting downloads right now. Try again later".into()
     } else if has(&["http error 403"]) {
-        "The site refused the download. Try again; restarting the app updates yt-dlp".into()
+        "The site refused the download. Try again in a minute, the app is checking for a newer yt-dlp".into()
     } else if has(&["requested format is not available"]) {
         "That quality isn't available for this video".into()
     } else if has(&["live event will begin", "premieres in"]) {
@@ -1004,18 +1379,21 @@ fn friendly_error(raw: &str) -> String {
             Some((_, after)) => after.split_once(": ").map(|p| p.1).unwrap_or(after),
             None => rest,
         };
-        rest.to_string()
+        // (some messages repeat a whole link)
+        if rest.chars().count() > 120 { rest.chars().take(119).chain(['…']).collect() } else { rest.to_string() }
     }
 }
 
 /// The same video has many addresses on YouTube (short links, a time to start
 /// at, the playlist it was opened from): this is one name for all of them.
 fn page_id(url: &str) -> String {
-    let re = Regex::new(
-        r"^https?://(?:(?:www\.|m\.|music\.)?youtube\.com/(?:watch\?(?:[^#]*&)?v=|shorts/|live/)|youtu\.be/)([\w-]+)",
-    )
-    .unwrap();
-    match re.captures(url) {
+    static YOUTUBE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^https?://(?:(?:www\.|m\.|music\.)?youtube\.com/(?:watch\?(?:[^#]*&)?v=|shorts/|live/)|youtu\.be/)([\w-]+)",
+        )
+        .unwrap()
+    });
+    match YOUTUBE.captures(url) {
         Some(c) => format!("youtube:{}", &c[1]),
         None => url.trim_end_matches('/').to_string(),
     }
@@ -1068,54 +1446,69 @@ fn error_needs_sign_in(message: &str) -> bool {
 
 fn run_job(weak: Weak<AppWindow>, shared: Arc<Shared>, id: i32, req: Request) {
     let outcome = run_job_inner(&weak, &shared, id, &req);
-    let ask_sign_in = shared.needs_sign_in.lock().unwrap().contains_key(&id);
+    shared.leave_queue(id);
+    if shared.quitting.load(Ordering::SeqCst) {
+        return; // the list is being saved with this download as stopped
+    }
     shared.running.lock().unwrap().remove(&id);
     shared.cancelled.lock().unwrap().remove(&id);
-    let has_file = shared.files.lock().unwrap().get(&id).map(|f| !f.is_empty()).unwrap_or(false);
+    shared.active.lock().unwrap().remove(&id);
+    let ask_sign_in = shared.needs_sign_in.lock().unwrap().contains_key(&id);
+    let ask_premium = shared.premium_blocked.lock().unwrap().contains_key(&id);
+    let files = shared.files.lock().unwrap().get(&id).cloned().unwrap_or_default();
+    let height = shared.heights.lock().unwrap().remove(&id);
     let note = shared.notes.lock().unwrap().remove(&id);
-    if !matches!(outcome, Outcome::Done) {
-        // Not downloaded after all: let the Download button offer the link again.
-        shared.taken.lock().unwrap().remove(&request_key(&req.url, &req));
-    }
-    if matches!(outcome, Outcome::Failed(_)) {
-        let mut again = req.clone();
-        again.browser = None;
-        again.premium_name = false;
+    let missing = shared.missing.lock().unwrap().remove(&id);
+    let ok = matches!(outcome, Outcome::Done | Outcome::Partly(..));
+    let cancelled = matches!(outcome, Outcome::Cancelled);
+    if ok {
+        shared.targets.lock().unwrap().remove(&id);
+    } else {
+        // Not downloaded after all: let the buttons offer the link again.
+        if let Some(key) = shared.keys.lock().unwrap().remove(&id) {
+            shared.taken.lock().unwrap().remove(&key);
+        }
+        let again = Request { browser: None, premium_name: false, ..req.clone() };
         shared.failed_requests.lock().unwrap().insert(id, again);
     }
-    let height = shared.heights.lock().unwrap().remove(&id);
-    let files = shared.files.lock().unwrap().get(&id).cloned().unwrap_or_default();
-    let done = done_text(&req, height.as_deref(), &files, note);
-    let (ok, cancelled) = (matches!(outcome, Outcome::Done), matches!(outcome, Outcome::Cancelled));
+    if cancelled {
+        // (after a failure they stay: trying again goes on where it stopped)
+        discard_unfinished(&shared, id);
+    }
+    let done = done_text(&req, height.as_deref(), &files, note, missing);
     update_job(&weak, id, move |job| {
         job.active = false;
-        job.has_file = has_file;
+        job.has_file = !files.is_empty();
+        job.can_retry = !ok;
         match outcome {
-            Outcome::Done => {
+            Outcome::Done | Outcome::Partly(..) => {
                 job.progress = 1.0;
                 job.status = done.into();
             }
-            Outcome::Cancelled => job.status = "Cancelled".into(),
+            Outcome::Cancelled => {
+                job.progress = 0.0;
+                job.cancelled = true;
+                job.status = "Cancelled".into();
+            }
             Outcome::Failed(msg) => {
                 job.failed = true;
-                job.can_retry = true;
                 job.status = friendly_error(&msg).into();
                 job.detail = msg.into();
             }
         }
     });
-    {
-        let shared = shared.clone();
-        let _ = weak.upgrade_in_event_loop(move |ui| {
-            save_history(&ui, &shared);
-            // Out of sight: tell the user through the system instead, with one
-            // notice once everything has stopped rather than one per download.
-            let hidden = shared.window_hidden.load(Ordering::Relaxed) || ui.window().is_minimized();
-            let (mut title, mut active) = (String::new(), 0);
-            with_jobs(&ui, |jobs| {
-                title = jobs.iter().find(|j| j.id == id).map(|j| j.title.to_string()).unwrap_or_default();
-                active = jobs.iter().filter(|j| j.active).count();
-            });
+    let _ = weak.upgrade_in_event_loop(move |ui| {
+        save_soon(&ui, &shared);
+        refresh_offer(&ui, &shared);
+        // Out of sight: tell the user through the system instead, with one
+        // notice once everything has stopped rather than one per download.
+        let hidden = shared.window_hidden.load(Ordering::Relaxed) || ui.window().is_minimized();
+        let (mut title, mut active) = (String::new(), 0);
+        with_jobs(&ui, |jobs| {
+            title = job_row(jobs, id).map(|(_, j)| j.title.to_string()).unwrap_or_default();
+            active = jobs.iter().filter(|j| j.active).count();
+        });
+        {
             let mut unseen = shared.unseen.lock().unwrap();
             if hidden && !cancelled {
                 if ok { unseen.0 += 1 } else { unseen.1 += 1 }
@@ -1134,155 +1527,162 @@ fn run_job(weak: Weak<AppWindow>, shared: Arc<Shared>, id: i32, req: Request) {
                     }
                 }
             }
-        });
-    }
-    if ask_sign_in {
-        let _ = weak.upgrade_in_event_loop(move |ui| ui.invoke_sign_in_needed(id));
-    }
-    if shared.premium_blocked.lock().unwrap().contains_key(&id) {
-        let _ = weak.upgrade_in_event_loop(move |ui| ui.invoke_premium_unavailable(id));
-    }
+        }
+        if ask_sign_in {
+            ui.invoke_sign_in_needed(id);
+        }
+        if ask_premium {
+            ui.invoke_premium_unavailable(id);
+        }
+    });
 }
 
-fn run_job_inner(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request) -> Outcome {
-    // 1. Wait until yt-dlp / ffmpeg are in place.
+/// Waits until yt-dlp is in place and it is this job's turn. None: cancelled.
+fn wait_for_turn<'a>(weak: &Weak<AppWindow>, shared: &'a Shared, id: i32) -> Option<Turn<'a>> {
     {
         let (lock, cv) = &shared.setup_done;
         let mut done = lock.lock().unwrap();
         if !*done {
-            update_job(weak, id, |j| j.status = "Waiting for first-time setup…".into());
+            update_job(weak, id, |j| j.status = "Waiting for setup to finish…".into());
         }
         while !*done {
             if shared.is_cancelled(id) {
-                return Outcome::Cancelled;
+                return None;
             }
             done = cv.wait_timeout(done, Duration::from_millis(300)).unwrap().0;
         }
     }
-
-    // 2. Wait for a free download slot.
-    {
-        let (lock, cv) = &shared.free_slots;
-        let mut free = lock.lock().unwrap();
-        if *free == 0 {
+    let (lock, cv) = &shared.turns;
+    let mut turns = lock.lock().unwrap();
+    let mut told = false;
+    while turns.free == 0 || turns.waiting.first() != Some(&id) {
+        if shared.is_cancelled(id) {
+            return None;
+        }
+        if turns.free == 0 && !told {
+            told = true;
             let n = shared.max_parallel;
             update_job(weak, id, move |j| j.status = format!("Queued — {n} downloads already running").into());
         }
-        while *free == 0 {
+        turns = cv.wait_timeout(turns, Duration::from_millis(300)).unwrap().0;
+    }
+    turns.free -= 1;
+    turns.waiting.remove(&id);
+    // The next in line may have a turn free as well.
+    cv.notify_all();
+    Some(Turn(shared))
+}
+
+fn run_job_inner(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request) -> Outcome {
+    let Some(_turn) = wait_for_turn(weak, shared, id) else { return Outcome::Cancelled };
+    let outcome = if req.premium { premium_download(weak, shared, id, req) } else { regular_download(weak, shared, id, req) };
+    if let Outcome::Partly(n, error) = &outcome {
+        let why = if error_needs_sign_in(error) { " (sign-in needed)" } else { "" };
+        shared.missing.lock().unwrap().insert(id, format!("{n} couldn't be downloaded{why}"));
+    }
+    outcome
+}
+
+/// Premium quality only exists for a signed-in Premium account, so it needs a
+/// browser login from the start. For each login, check whether YouTube offers a
+/// Premium version; if one does, download with it. Otherwise don't quietly
+/// download something else: stop, and let a message explain why and offer the
+/// regular best quality instead.
+fn premium_download(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request) -> Outcome {
+    let blocked = |block: PremiumBlock, checked: Vec<String>| {
+        shared.premium_blocked.lock().unwrap().insert(id, (req.clone(), block, checked));
+        Outcome::Failed(PREMIUM_BLOCKED_MESSAGE.into())
+    };
+    if !req.auto_sign_in {
+        return blocked(PremiumBlock::SignInOff, Vec::new());
+    }
+    let browsers = tools::installed_browsers();
+    if browsers.is_empty() {
+        return blocked(PremiumBlock::NoBrowser, Vec::new());
+    }
+    if let Err(outcome) = prepare_login(weak, shared, id, &req.url) {
+        return outcome;
+    }
+    let mut last_error: Option<String> = None;
+    for browser in &browsers {
+        if shared.is_cancelled(id) {
+            return Outcome::Cancelled;
+        }
+        let name = browser.to_string();
+        update_job(weak, id, move |j| {
+            j.status = format!("Checking for Premium quality with your {name} login…").into();
+        });
+        // A playlist can't be checked video by video up front, so it is simply
+        // downloaded signed in, without the Premium file name.
+        let confirmed = !req.playlist && premium_offered(shared, id, req, browser);
+        if !confirmed && !req.playlist {
+            continue;
+        }
+        let attempt = Request { browser: Some(browser.to_string()), premium_name: confirmed, ..req.clone() };
+        match download(weak, shared, id, &attempt) {
+            // This login wasn't enough for a playlist; another may be.
+            Outcome::Failed(error) if !confirmed && error_needs_sign_in(&error) => last_error = Some(error),
+            Outcome::Done => {
+                let note = if confirmed { "Premium quality".to_string() } else { format!("signed in with {browser}") };
+                shared.notes.lock().unwrap().insert(id, note);
+                return Outcome::Done;
+            }
+            // Anything else that goes wrong has nothing to do with Premium.
+            other => return other,
+        }
+    }
+    if shared.is_cancelled(id) {
+        return Outcome::Cancelled;
+    }
+    match last_error {
+        Some(error) => Outcome::Failed(error),
+        None => blocked(PremiumBlock::NotOffered, browsers.iter().map(|b| b.to_string()).collect()),
+    }
+}
+
+fn regular_download(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request) -> Outcome {
+    let first = download(weak, shared, id, req);
+    // Does the site want a login? With automatic sign-in, retry with each
+    // browser login found on this computer until one works. If a playlist only
+    // lacks a few videos, going through all of it again is worth it just once.
+    let (error, tries) = match &first {
+        Outcome::Failed(error) if error_needs_sign_in(error) => (error.clone(), usize::MAX),
+        Outcome::Partly(_, error) if error_needs_sign_in(error) => (error.clone(), 1),
+        _ => return first,
+    };
+    let whole = matches!(first, Outcome::Failed(_));
+    let mut tried: Vec<String> = Vec::new();
+    if req.auto_sign_in {
+        let browsers = tools::installed_browsers();
+        if !browsers.is_empty() {
+            match prepare_login(weak, shared, id, &req.url) {
+                Ok(()) => {}
+                Err(_) if !whole => return first,
+                Err(outcome) => return outcome,
+            }
+        }
+        for browser in browsers.into_iter().take(tries) {
             if shared.is_cancelled(id) {
                 return Outcome::Cancelled;
             }
-            free = cv.wait_timeout(free, Duration::from_millis(300)).unwrap().0;
-        }
-        *free -= 1;
-    }
-    // Premium quality only exists for a signed-in Premium account, so it needs a
-    // browser login from the start. For each login, check whether YouTube offers
-    // a Premium version; if one does, download with it. Otherwise download the
-    // best regular quality and say so on the row.
-    let mut regular = req.clone();
-    regular.premium = false;
-    let mut premium_result: Option<Outcome> = None;
-    if req.premium {
-        let mut checked: Vec<String> = Vec::new();
-        let block = if !req.auto_sign_in {
-            PremiumBlock::SignInOff
-        } else {
-            let browsers = tools::installed_browsers();
-            checked = browsers.iter().map(|b| b.to_string()).collect();
-            for browser in &browsers {
-                if shared.is_cancelled(id) {
-                    premium_result = Some(Outcome::Cancelled);
-                    break;
-                }
-                let name = browser.to_string();
-                update_job(weak, id, move |j| {
-                    j.status = format!("Checking for Premium quality with your {name} login…").into();
-                });
-                // A playlist can't be checked video by video up front, so it is
-                // simply downloaded signed in, without the Premium file name.
-                let confirmed = !req.playlist && premium_offered(req, browser);
-                if !confirmed && !req.playlist {
-                    continue;
-                }
-                let mut attempt = req.clone();
-                attempt.browser = Some(browser.to_string());
-                attempt.premium_name = confirmed;
-                match download(weak, shared, id, &attempt) {
-                    Outcome::Failed(_) => {}
-                    Outcome::Done => {
-                        let note = if confirmed { "Premium quality".to_string() } else { format!("signed in with {browser}") };
-                        shared.notes.lock().unwrap().insert(id, note);
-                        premium_result = Some(Outcome::Done);
-                        break;
-                    }
-                    Outcome::Cancelled => {
-                        premium_result = Some(Outcome::Cancelled);
-                        break;
-                    }
-                }
-            }
-            if browsers.is_empty() {
-                PremiumBlock::NoBrowser
-            } else {
-                PremiumBlock::NotOffered
-            }
-        };
-        if premium_result.is_none() {
-            // Don't quietly download something else: stop, and let a message
-            // explain why and offer the regular best quality instead.
-            shared.premium_blocked.lock().unwrap().insert(id, (req.clone(), block, checked));
-            premium_result = Some(Outcome::Failed(PREMIUM_BLOCKED_MESSAGE.into()));
-        }
-    }
-    let req = &regular;
-    let mut outcome = match premium_result {
-        Some(result) => result,
-        None => download(weak, shared, id, req),
-    };
-
-    // The site wants a login. With automatic sign-in, retry with each browser
-    // login found on this computer until one works.
-    let first_error = match &outcome {
-        Outcome::Failed(msg) if error_needs_sign_in(msg) => Some(msg.clone()),
-        _ => None,
-    };
-    if let Some(first_error) = first_error {
-        let mut tried: Vec<String> = Vec::new();
-        if req.auto_sign_in && req.browser.is_none() {
-            for browser in tools::installed_browsers() {
-                if shared.is_cancelled(id) {
-                    outcome = Outcome::Cancelled;
-                    break;
-                }
-                update_job(weak, id, move |j| {
-                    j.progress = 0.0;
-                    j.status = format!("This video needs a login — trying your {browser} login…").into();
-                });
-                tried.push(browser.to_string());
-                let mut attempt = req.clone();
-                attempt.browser = Some(browser.to_string());
-                match download(weak, shared, id, &attempt) {
-                    Outcome::Failed(_) => {}
-                    other => {
-                        outcome = other;
-                        break;
-                    }
-                }
+            update_job(weak, id, move |j| {
+                j.progress = 0.0;
+                j.status = format!("This video needs a login — trying your {browser} login…").into();
+            });
+            tried.push(browser.to_string());
+            let attempt = Request { browser: Some(browser.to_string()), ..req.clone() };
+            match download(weak, shared, id, &attempt) {
+                Outcome::Failed(_) => {}
+                other => return other,
             }
         }
-        if matches!(outcome, Outcome::Failed(_)) {
-            // Keep the site's own message on the row, and explain in a pop-up.
-            outcome = Outcome::Failed(first_error);
-            shared.needs_sign_in.lock().unwrap().insert(id, (req.clone(), tried));
-        }
     }
-    {
-        let (lock, cv) = &shared.free_slots;
-        *lock.lock().unwrap() += 1;
-        cv.notify_all();
+    if whole {
+        // Keep the site's own message on the row, and explain in a pop-up.
+        shared.needs_sign_in.lock().unwrap().insert(id, (req.clone(), tried));
+        return Outcome::Failed(error);
     }
-    outcome
+    first
 }
 
 fn download(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request) -> Outcome {
@@ -1290,7 +1690,8 @@ fn download(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request
         return Outcome::Cancelled;
     }
     let Some(ytdlp) = tools::ytdlp_path() else {
-        return Outcome::Failed("yt-dlp is missing — check your internet connection and restart".into());
+        shared.ask_for_upkeep();
+        return Outcome::Failed("yt-dlp is missing: check your internet connection, then retry".into());
     };
     if let Err(e) = std::fs::create_dir_all(&req.out_dir) {
         return Outcome::Failed(format!("Can't create the save folder: {e}"));
@@ -1302,64 +1703,50 @@ fn download(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request
     cmd.args(build_args(req, ffmpeg.as_ref()))
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUTF8", "1")
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // no console window
-    }
-
-    let mut child = match cmd.spawn() {
+    let mut child = match spawn_quietly(&mut cmd) {
         Ok(c) => c,
-        Err(e) => return Outcome::Failed(format!("Couldn't start yt-dlp: {e}")),
+        Err(e) => {
+            repair_ytdlp(shared);
+            return Outcome::Failed(format!("Couldn't start yt-dlp: {e}"));
+        }
     };
     shared.running.lock().unwrap().insert(id, child.id());
     if shared.is_cancelled(id) {
-        kill_tree(child.id());
+        kill_trees(&[child.id()]);
     }
 
     // Errors arrive on stderr; keep the last one to show on the row.
-    let last_error = Arc::new(Mutex::new(String::new()));
+    let errors = Arc::new(Mutex::new((0usize, String::new())));
     let stderr_thread = child.stderr.take().map(|stderr| {
-        let weak = weak.clone();
-        let last_error = last_error.clone();
+        let errors = errors.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
                 let line = String::from_utf8_lossy(&line).trim_end().to_string();
-                if line.is_empty() {
-                    continue;
-                }
                 if line.starts_with("ERROR") {
-                    *last_error.lock().unwrap() = line.clone();
+                    let mut errors = errors.lock().unwrap();
+                    errors.0 += 1;
+                    errors.1 = line.clone();
                 }
-                log_from_thread(&weak, line);
+                if !line.is_empty() {
+                    log_line(&line);
+                }
             }
         })
     });
 
-    let progress_re =
-        Regex::new(r"^\[download\]\s+([\d.]+)%\s+of\s+~?\s*\S+\s+at\s+(\S+)(?:\s+ETA\s+(\S+))?").unwrap();
-    let finished_re = Regex::new(r"^\[download\]\s+100(?:\.0)?%\s+of\b").unwrap();
-    let mut position = String::new(); // "[2/10] " inside a playlist
-
+    let mut progress = progress::Progress::default();
+    let mut spoke = false; // whether it got as far as saying anything of its own
     if let Some(stdout) = child.stdout.take() {
         for raw in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
             let line = String::from_utf8_lossy(&raw).trim_end().to_string();
+            spoke = spoke || line.starts_with("YTDL_") || line.starts_with('[');
 
             if let Some(info) = line.strip_prefix(INFO_PREFIX) {
                 let parts: Vec<&str> = info.splitn(4, "::").collect();
                 if parts.len() == 4 {
-                    position = match (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
-                        (Ok(i), Ok(n)) => format!("[{i}/{n}] "),
-                        _ => String::new(),
-                    };
+                    progress.next_video(parts[0].parse().ok().zip(parts[1].parse().ok()));
                     let title = if req.playlist && !parts[2].trim().is_empty() {
                         parts[2].trim().to_string()
                     } else {
@@ -1369,52 +1756,36 @@ fn download(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request
                         update_job(weak, id, move |j| j.title = title.into());
                     }
                 }
-                continue;
-            }
-
-            if let Some(height) = line.strip_prefix(HEIGHT_PREFIX) {
+            } else if let Some(formats) = line.strip_prefix(FORMATS_PREFIX) {
+                progress.formats(formats);
+            } else if let Some(height) = line.strip_prefix(HEIGHT_PREFIX) {
                 shared.heights.lock().unwrap().insert(id, height.trim().to_string());
-                continue;
-            }
-
-            if let Some(url) = line.strip_prefix(THUMB_PREFIX) {
+            } else if let Some(target) = line.strip_prefix(TARGET_PREFIX) {
+                shared.targets.lock().unwrap().insert(id, target.into());
+            } else if let Some(url) = line.strip_prefix(THUMB_PREFIX) {
                 fetch_thumbnail(weak, shared, id, url.trim());
-                continue;
-            }
-
-            if let Some(path) = line.strip_prefix(FILE_PREFIX) {
-                let path = PathBuf::from(path.trim());
-                if !path.as_os_str().is_empty() {
-                    shared.files.lock().unwrap().entry(id).or_default().push(path);
+            } else if let Some(path) = line.strip_prefix(FILE_PREFIX) {
+                // (told again for a file that was already there from an earlier try)
+                let mut files = shared.files.lock().unwrap();
+                let files = files.entry(id).or_default();
+                if !path.is_empty() && !files.iter().any(|f| f.as_os_str() == path) {
+                    files.push(path.into());
                 }
-                continue;
-            }
-
-            if let Some(c) = progress_re.captures(&line) {
-                let pct: f32 = c[1].parse().unwrap_or(0.0);
-                let eta = c.get(3).map(|m| format!(" · {} left", m.as_str())).unwrap_or_default();
-                let status = format!("{position}{pct:.1}% · {}{eta}", &c[2]);
+            } else if let Some(update) = progress.line(&line) {
                 update_job(weak, id, move |j| {
-                    j.progress = pct / 100.0;
-                    j.status = status.into();
+                    if let Some(bar) = update.bar {
+                        j.progress = bar;
+                    }
+                    j.status = update.text.into();
                 });
-                continue;
-            }
-
-            if finished_re.is_match(&line) {
-                let status = format!("{position}Processing…");
-                update_job(weak, id, move |j| {
-                    j.progress = 1.0;
-                    j.status = status.into();
-                });
-            }
-            if !line.is_empty() {
-                log_from_thread(weak, line);
+            } else if !line.is_empty() {
+                log_line(&line);
             }
         }
     }
 
     let status = child.wait();
+    shared.running.lock().unwrap().remove(&id);
     if let Some(t) = stderr_thread {
         let _ = t.join();
     }
@@ -1422,112 +1793,208 @@ fn download(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request
     if shared.is_cancelled(id) {
         return Outcome::Cancelled;
     }
+    let (count, error) = std::mem::take(&mut *errors.lock().unwrap());
+    if error.to_lowercase().contains("http error 403") {
+        // Usually the site has changed and a newer yt-dlp knows about it.
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap();
+        if last.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
+            *last = Some(Instant::now());
+            tools::recheck_ytdlp(false);
+            shared.ask_for_upkeep();
+        }
+    }
     match status {
         Ok(s) if s.success() => Outcome::Done,
-        Ok(_) => {
-            let err = last_error.lock().unwrap().clone();
-            Outcome::Failed(if err.is_empty() { "Download failed — see the log".into() } else { err })
+        Ok(_) if req.playlist && shared.files.lock().unwrap().get(&id).is_some_and(|f| !f.is_empty()) => {
+            Outcome::Partly(count.max(1), error)
         }
+        Ok(_) if error.is_empty() && !spoke => {
+            repair_ytdlp(shared);
+            Outcome::Failed("yt-dlp didn't start properly. It is being installed again, so retry in a minute".into())
+        }
+        Ok(_) if error.is_empty() => Outcome::Failed("Download failed: the log has the details".into()),
+        Ok(_) => Outcome::Failed(error),
         Err(e) => Outcome::Failed(format!("yt-dlp stopped unexpectedly: {e}")),
     }
 }
 
-fn start_setup(weak: Weak<AppWindow>, shared: Arc<Shared>) {
-    std::thread::spawn(move || {
-        let log = |line: String| log_from_thread(&weak, line);
-        let set_status = |text: String, ok: bool| {
-            let _ = weak.upgrade_in_event_loop(move |ui| {
-                ui.set_status(text.into());
-                ui.set_status_ok(ok);
-            });
-        };
+/// Has a damaged yt-dlp replaced, once per run of the app at most.
+fn repair_ytdlp(shared: &Shared) {
+    static TRIED: AtomicBool = AtomicBool::new(false);
+    if !TRIED.swap(true, Ordering::Relaxed) {
+        log_line("yt-dlp seems to be damaged: installing it again.");
+        tools::recheck_ytdlp(true);
+        shared.ask_for_upkeep();
+    }
+}
 
-        set_status("Setting up yt-dlp and ffmpeg…".into(), true);
-        // While a helper is being fetched, say which one and how far along it is.
-        let setting_up = Arc::new(AtomicBool::new(true));
-        let ticker = std::thread::spawn({
-            let setting_up = setting_up.clone();
-            let weak = weak.clone();
-            move || {
-                let mut downloading = false;
-                while setting_up.load(Ordering::Relaxed) {
-                    let progress = *tools::DOWNLOAD_PROGRESS.lock().unwrap();
-                    if progress.is_none() && downloading {
-                        // The file has arrived and is being put in place.
-                        let _ = weak.upgrade_in_event_loop(|ui| ui.set_status("Setting up: unpacking…".into()));
+/// Does `work` while telling in the status bar which file is being fetched and
+/// how far along it is.
+fn with_setup_progress(weak: &Weak<AppWindow>, work: impl FnOnce()) {
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let teller = std::thread::spawn({
+        let weak = weak.clone();
+        move || {
+            use std::sync::mpsc::RecvTimeoutError::Timeout;
+            let mut downloading = false;
+            while stopped.recv_timeout(Duration::from_millis(400)) == Err(Timeout) {
+                let progress = *tools::DOWNLOAD_PROGRESS.lock().unwrap();
+                let mb = |b: u64| b / 1_048_576;
+                let text = match progress {
+                    Some((what, done, Some(total))) if total > 0 => {
+                        format!("Setting up: downloading {what}, {} of {} MB", mb(done), mb(total))
                     }
-                    downloading = progress.is_some();
-                    if let Some((what, done, total)) = progress {
-                        let mb = |b: u64| b / 1_048_576;
-                        let text = match total {
-                            Some(total) if total > 0 => {
-                                format!("Setting up: downloading {what}, {} of {} MB", mb(done), mb(total))
-                            }
-                            _ => format!("Setting up: downloading {what}, {} MB so far", mb(done)),
-                        };
-                        let _ = weak.upgrade_in_event_loop(move |ui| {
-                            ui.set_status(text.into());
-                            ui.set_status_ok(true);
-                        });
-                    }
-                    std::thread::sleep(Duration::from_millis(400));
-                }
+                    Some((what, done, _)) => format!("Setting up: downloading {what}, {} MB so far", mb(done)),
+                    // The file has arrived and is being put in place.
+                    None if downloading => "Setting up: unpacking…".into(),
+                    None => continue,
+                };
+                downloading = progress.is_some();
+                set_standing_status(&weak, text, true);
             }
-        });
-        if let Err(e) = tools::ensure_ytdlp(&log) {
-            log(format!("yt-dlp setup error: {e}"));
-        }
-        if let Err(e) = tools::ensure_ffmpeg(&log) {
-            log(format!("ffmpeg setup error: {e}"));
-        }
-        setting_up.store(false, Ordering::Relaxed);
-        let _ = ticker.join();
-
-        if tools::ytdlp_path().is_none() {
-            set_status("yt-dlp is missing — check your internet connection, then restart.".into(), false);
-        } else if tools::find_ffmpeg().is_none() {
-            set_status("Ready, but ffmpeg is missing: quality is limited and audio conversion won't work.".into(), false);
-        } else {
-            // Nothing to report: keep the status bar empty. Version details live in settings.
-            set_status(String::new(), true);
-        }
-
-        let version = format!(
-            "yt-dlp {}{}",
-            tools::ytdlp_version().unwrap_or_else(|| "not installed".into()),
-            updates::current_build().map(|b| format!(" · app version {b}")).unwrap_or_default()
-        );
-        let _ = weak.upgrade_in_event_loop(move |ui| ui.set_version_text(version.into()));
-
-        let (lock, cv) = &shared.setup_done;
-        *lock.lock().unwrap() = true;
-        cv.notify_all();
-
-        // Only a reminder: nothing is downloaded or installed here. Checked at
-        // start and every few hours after, so a long-running app hears too.
-        updates::cleanup_after_update();
-        loop {
-            match updates::newer_build() {
-                Ok(Some(build)) => {
-                    let _ = weak.upgrade_in_event_loop(move |ui| {
-                        // Not again for a version already offered (and perhaps
-                        // put off with "Later"), nor while one is installing.
-                        if build as i32 <= ui.get_update_build() || ui.get_update_done() {
-                            return;
-                        }
-                        ui.set_update_build(build as i32);
-                        ui.set_update_text(format!("A newer version of the app is available (version {build}).").into());
-                        ui.set_update_button(
-                            if updates::can_self_install() { "Update now" } else { "Open download page" }.into(),
-                        );
-                    });
-                }
-                Ok(None) => {}
-                Err(e) => log(format!("Couldn't check for a newer app version: {e}")),
-            }
-            std::thread::sleep(Duration::from_secs(3 * 3600));
         }
     });
+    work();
+    drop(stop);
+    let _ = teller.join();
+}
+
+/// Puts yt-dlp and ffmpeg in place, then looks after them, and after news of a
+/// newer version of the app, for as long as the app runs.
+fn start_setup(weak: Weak<AppWindow>, shared: Arc<Shared>) {
+    std::thread::spawn(move || {
+        let log = |line: String| log_line(&line);
+        let tell_version = || {
+            let version = format!(
+                "yt-dlp {}{}",
+                tools::ytdlp_version().unwrap_or_else(|| "not installed".into()),
+                updates::current_build().map(|b| format!(" · app version {b}")).unwrap_or_default()
+            );
+            let _ = weak.upgrade_in_event_loop(move |ui| ui.set_version_text(version.into()));
+        };
+        let let_downloads_go = || {
+            let (lock, cv) = &shared.setup_done;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        };
+        let ffmpeg_missing = || tools::find_ffmpeg().is_none();
+        let get_ffmpeg = || {
+            if let Err(e) = tools::ensure_ffmpeg(&log) {
+                log(format!("ffmpeg setup error: {e}"));
+            }
+        };
+        let tell_ffmpeg = || {
+            if ffmpeg_missing() {
+                set_standing_status(&weak, "ffmpeg is still missing: quality is limited and there's no audio conversion", false);
+            } else {
+                set_standing_status(&weak, "", true);
+            }
+        };
+
+        if tools::ytdlp_path().is_none() || ffmpeg_missing() {
+            set_standing_status(&weak, "Setting up yt-dlp and ffmpeg…", true);
+        }
+        // Without yt-dlp nothing works, so keep trying until it is there.
+        loop {
+            with_setup_progress(&weak, || {
+                if let Err(e) = tools::ensure_ytdlp(&log) {
+                    log(format!("yt-dlp setup error: {e}"));
+                }
+            });
+            if tools::ytdlp_path().is_some() {
+                break;
+            }
+            if !tools::ytdlp_available() {
+                set_standing_status(&weak, "There is no ready-made yt-dlp for this kind of computer", false);
+                break;
+            }
+            set_standing_status(&weak, "yt-dlp couldn't be downloaded. Check your internet; trying again soon", false);
+            wait_for_upkeep(&shared, Duration::from_secs(20));
+        }
+        if tools::ytdlp_path().is_some() {
+            if ffmpeg_missing() {
+                with_setup_progress(&weak, get_ffmpeg);
+            }
+            tell_ffmpeg();
+        }
+        tell_version();
+        let_downloads_go();
+        updates::cleanup_after_update();
+
+        // From here on: a look at everything every few hours, or sooner when
+        // something is missing or a download asks for it.
+        const USUAL: Duration = Duration::from_secs(3 * 3600);
+        let mut app_checked: Option<Instant> = None;
+        // (all of the below was done a moment ago)
+        let mut just_set_up = true;
+        loop {
+            // Only a reminder: nothing is downloaded or installed here.
+            if app_checked.is_none_or(|t| t.elapsed() >= USUAL) {
+                app_checked = Some(Instant::now());
+                match updates::newer_build() {
+                    Ok(Some(build)) => {
+                        let _ = weak.upgrade_in_event_loop(move |ui| {
+                            // Not again for a version already offered (and perhaps
+                            // put off with "Later"), nor while one is installing.
+                            if build as i32 <= ui.get_update_build() || ui.get_update_done() {
+                                return;
+                            }
+                            ui.set_update_build(build as i32);
+                            ui.set_update_text(format!("A newer version of the app is available (version {build}).").into());
+                            ui.set_update_button(
+                                if updates::can_self_install() { "Update now" } else { "Open download page" }.into(),
+                            );
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(e) => log(format!("Couldn't check for a newer app version: {e}")),
+                }
+            }
+
+            let mut next = USUAL;
+            if std::mem::take(&mut just_set_up) {
+                next = if ffmpeg_missing() { Duration::from_secs(60) } else { Duration::from_secs(20) };
+                wait_for_upkeep(&shared, next);
+                continue;
+            }
+            if tools::ytdlp_check_due() {
+                // Its files can't be replaced while it runs: hold new downloads
+                // back, unless some are going already.
+                *shared.setup_done.0.lock().unwrap() = false;
+                if shared.active.lock().unwrap().is_empty() && shared.running.lock().unwrap().is_empty() {
+                    if let Err(e) = tools::ensure_ytdlp(&log) {
+                        log(format!("yt-dlp setup error: {e}"));
+                    }
+                    tell_version();
+                } else {
+                    next = Duration::from_secs(60);
+                }
+                let_downloads_go();
+            }
+            if ffmpeg_missing() {
+                get_ffmpeg();
+                tell_ffmpeg();
+                if ffmpeg_missing() {
+                    next = Duration::from_secs(120);
+                }
+            } else if tools::ffmpeg_refresh_due() {
+                log("ffmpeg is over 30 days old — refreshing…".into());
+                if let Err(e) = tools::install_ffmpeg(&log) {
+                    log(format!("ffmpeg wasn't refreshed ({e}); keeping the old one."));
+                }
+            }
+            wait_for_upkeep(&shared, next);
+        }
+    });
+}
+
+/// Sleeps until upkeep is asked for, or for `at_most`.
+fn wait_for_upkeep(shared: &Shared, at_most: Duration) {
+    let (lock, cv) = &shared.upkeep;
+    let asked = lock.lock().unwrap();
+    let (mut asked, _) = cv.wait_timeout_while(asked, at_most, |asked| !*asked).unwrap();
+    *asked = false;
 }
 
 /// Windows 11 draws frameless windows square and without a shadow unless asked.
@@ -1566,13 +2033,9 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
 
-    // Off the start-up path: the window shouldn't wait for it.
-    #[cfg(windows)]
-    std::thread::spawn(winnotify::register);
-
     // Diagnostic: print the address "Grab from browser" would use, then exit.
     if std::env::args().nth(1).as_deref() == Some("--print-browser-url") {
-        println!("{}", browser::grab_url().unwrap_or_else(|| "(none found)".into()));
+        println!("{}", browser::grab_url().unwrap_or_else(|_| "(none found)".into()));
         return Ok(());
     }
 
@@ -1582,6 +2045,22 @@ fn main() -> Result<(), slint::PlatformError> {
         println!("address: {}", browser::front_url().unwrap_or_else(|| "(none)".into()));
         return Ok(());
     }
+
+    // Uninstalls without asking, for those who would rather do it by command.
+    if std::env::args().nth(1).as_deref() == Some("--uninstall") {
+        uninstall::run();
+        return Ok(());
+    }
+
+    // One copy at a time: a second one passes its link on and ends here.
+    let first_argument = std::env::args().nth(1).unwrap_or_default();
+    let given_link = extract_url(&first_argument).unwrap_or_default();
+    let patience = if first_argument == updates::RELAUNCHED { 15 } else { 0 };
+    let Some(_only) = instance::claim(&given_link, Duration::from_secs(patience)) else { return Ok(()) };
+
+    // Off the start-up path: the window shouldn't wait for it.
+    #[cfg(windows)]
+    std::thread::spawn(winnotify::register);
 
     // macOS keeps its own close/minimize/zoom buttons, laid over the app's header.
     #[cfg(target_os = "macos")]
@@ -1615,16 +2094,23 @@ fn main() -> Result<(), slint::PlatformError> {
         .clamp(2, 4);
     let shared = Arc::new(Shared {
         setup_done: (Mutex::new(false), Condvar::new()),
-        free_slots: (Mutex::new(max_parallel), Condvar::new()),
+        turns: (Mutex::new(Turns { free: max_parallel, waiting: BTreeSet::new() }), Condvar::new()),
         max_parallel,
+        quitting: AtomicBool::new(false),
+        active: Mutex::new(HashMap::new()),
+        targets: Mutex::new(HashMap::new()),
+        keys: Mutex::new(HashMap::new()),
+        upkeep: (Mutex::new(false), Condvar::new()),
         cancelled: Mutex::new(HashSet::new()),
         running: Mutex::new(HashMap::new()),
         files: Mutex::new(HashMap::new()),
         premium_blocked: Mutex::new(HashMap::new()),
         notes: Mutex::new(HashMap::new()),
+        missing: Mutex::new(HashMap::new()),
         needs_sign_in: Mutex::new(HashMap::new()),
         unseen: Mutex::new((0, 0, String::new())),
         browser_url: Mutex::new(None),
+        clip_links: Mutex::new(Vec::new()),
         clip_urls: Mutex::new(Vec::new()),
         minimized: AtomicBool::new(false),
         heights: Mutex::new(HashMap::new()),
@@ -1666,11 +2152,16 @@ fn main() -> Result<(), slint::PlatformError> {
     refresh_summary(&ui);
     ui.set_grab_supported(browser::supported());
 
-    // Mini mode: a small always-on-top strip. Remembers the full window's size.
-    let full_size: Rc<RefCell<Option<slint::LogicalSize>>> = Rc::new(RefCell::new(None));
+    // Mini mode: a small always-on-top strip. `normal_size` is what the full
+    // window goes back to.
+    let normal_size = Rc::new(Cell::new(match (settings.win_w, settings.win_h) {
+        (Some(w), Some(h)) => slint::LogicalSize::new(w.clamp(360.0, 3000.0), h.clamp(340.0, 2000.0)),
+        _ => DEFAULT_SIZE,
+    }));
+    let strip_size = slint::LogicalSize::new(STRIP_WIDTH, if ui.get_grab_supported() { 132.0 } else { 126.0 });
     let set_mini = {
         let weak = ui.as_weak();
-        let full_size = full_size.clone();
+        let normal_size = normal_size.clone();
         Rc::new(move |mini: bool| {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_mini() == mini {
@@ -1678,47 +2169,63 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             let window = ui.window();
             if mini {
+                note_normal_size(&ui, &normal_size);
                 window.set_maximized(false);
-                *full_size.borrow_mut() = Some(window.size().to_logical(window.scale_factor()));
                 ui.set_mini(true);
-                let height = if ui.get_grab_supported() { 132.0 } else { 126.0 };
-                window.set_size(slint::LogicalSize::new(360.0, height));
+                window.set_size(strip_size);
             } else {
                 ui.set_mini(false);
-                let size = (*full_size.borrow()).unwrap_or(slint::LogicalSize::new(440.0, 500.0));
-                window.set_size(size);
+                window.set_size(normal_size.get());
+                // The strip is often parked in a corner, where the full window
+                // would hang off the screen.
+                keep_on_screen(&ui, normal_size.get());
             }
         })
     };
     // Open the way it was left: same size, same place, mini mode if it was on.
-    if let (Some(w), Some(h)) = (settings.win_w, settings.win_h) {
-        ui.window().set_size(slint::LogicalSize::new(w.clamp(360.0, 3000.0), h.clamp(340.0, 2000.0)));
+    if settings.mini.unwrap_or(false) {
+        ui.set_mini(true);
+        ui.window().set_size(strip_size);
+    } else {
+        ui.window().set_size(normal_size.get());
     }
-    {
+    // (Windows calls the place of a minimized window -32000)
+    if let Some((x, y)) = settings.win_x.zip(settings.win_y).filter(|p| p.0 > -30_000 && p.1 > -30_000) {
+        ui.window().set_position(slint::PhysicalPosition::new(x, y));
+        // That spot may be on no screen any more: then bring the window back.
         let weak = ui.as_weak();
-        let set_mini = set_mini.clone();
-        let place = settings.win_x.zip(settings.win_y);
-        let was_mini = settings.mini.unwrap_or(false);
         slint::Timer::single_shot(Duration::from_millis(60), move || {
             let Some(ui) = weak.upgrade() else { return };
-            if let Some((x, y)) = place {
-                // Only if that spot is still on a screen (a monitor may be gone).
-                let mut on_screen = false;
-                ui.window().with_winit_window(|w| {
-                    on_screen = w.available_monitors().any(|m| {
-                        let (p, s) = (m.position(), m.size());
-                        x + 60 >= p.x && x + 60 < p.x + s.width as i32 && y >= p.y && y + 30 < p.y + s.height as i32
-                    });
-                });
-                if on_screen {
-                    ui.window().set_position(slint::PhysicalPosition::new(x, y));
+            ui.window().with_winit_window(|w| {
+                let mut screens = w.available_monitors().peekable();
+                if screens.peek().is_none() {
+                    return;
                 }
-            }
-            if was_mini {
-                set_mini(true);
-            }
+                let visible = screens.any(|m| {
+                    let (p, s) = (m.position(), m.size());
+                    x + 60 >= p.x && x + 60 < p.x + s.width as i32 && y >= p.y - 10 && y + 30 < p.y + s.height as i32
+                });
+                if let Some(screen) = w.primary_monitor().or_else(|| w.available_monitors().next()).filter(|_| !visible) {
+                    let (p, s, own) = (screen.position(), screen.size(), w.outer_size());
+                    w.set_outer_position(winit::dpi::PhysicalPosition::new(
+                        p.x + (s.width.saturating_sub(own.width) / 2) as i32,
+                        p.y + (s.height.saturating_sub(own.height) / 2) as i32,
+                    ));
+                }
+            });
         });
     }
+    // Also saved now and then: when the computer is shut down, the app is ended
+    // without being asked.
+    let window_saver = slint::Timer::default();
+    window_saver.start(slint::TimerMode::Repeated, Duration::from_secs(20), {
+        let (weak, shared, normal_size) = (ui.as_weak(), shared.clone(), normal_size.clone());
+        move || {
+            if let Some(ui) = weak.upgrade().filter(|_| !shared.window_hidden.load(Ordering::Relaxed)) {
+                save_window(&ui, &normal_size);
+            }
+        }
+    });
 
     ui.on_toggle_mini({
         let weak = ui.as_weak();
@@ -1756,7 +2263,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             let build = ui.get_update_build();
             if build <= 0 || !updates::can_self_install() {
-                let _ = open::that(updates::DOWNLOAD_PAGE);
+                open_elsewhere(updates::DOWNLOAD_PAGE);
                 return;
             }
             ui.set_update_text(format!("Downloading version {build}…").into());
@@ -1776,7 +2283,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         log_line(&format!("The update didn't install: {e}"));
                         let text = if e.contains("status code") {
                             format!("Version {build} couldn't be downloaded just now. Try again later, or get it from the download page.")
-                        } else if e.contains("ermission") || e.contains("denied") || e.contains("in use") {
+                        } else if ["(os error 5)", "(os error 13)", "(os error 32)", "ermission"].iter().any(|s| e.contains(s)) {
                             "The update couldn't replace the app's file. Get it from the download page instead.".to_string()
                         } else {
                             "The update couldn't be downloaded. Check your internet connection, or get it from the download page.".to_string()
@@ -1799,39 +2306,39 @@ fn main() -> Result<(), slint::PlatformError> {
     // What the open question is about: a download waiting for the playlist /
     // channel answer, or a finished job whose files are about to be deleted.
     let pending: Rc<RefCell<Option<Pending>>> = Rc::new(RefCell::new(None));
+    let uninstalling = Rc::new(Cell::new(false));
 
+    // Starts a download, unless the very same one is going already.
     let start_job = {
         let weak = ui.as_weak();
         let shared = shared.clone();
         let next_id = next_id.clone();
-        Rc::new(move |req: Request| {
-            let Some(ui) = weak.upgrade() else { return };
+        Rc::new(move |req: Request| -> bool {
+            let Some(ui) = weak.upgrade() else { return false };
+            if shared.is_active(&req) {
+                flash_status(&ui, "That one is already downloading.", true);
+                return false;
+            }
             let id = {
                 let mut n = next_id.borrow_mut();
                 *n += 1;
                 *n
             };
+            let key = request_key(&req.url, &req);
+            shared.taken.lock().unwrap().insert(key.clone());
+            shared.keys.lock().unwrap().insert(id, key);
+            shared.active.lock().unwrap().insert(id, req.clone());
+            shared.turns.0.lock().unwrap().waiting.insert(id);
             with_jobs(&ui, |jobs| {
-                jobs.insert(0, Job {
-                    id,
-                    title: req.url.clone().into(),
-                    status: "Starting…".into(),
-                    progress: 0.0,
-                    active: true,
-                    failed: false,
-                    has_file: false,
-                    has_thumb: false,
-                    thumb: Default::default(),
-                    can_retry: false,
-                    detail: Default::default(),
-                });
+                jobs.insert(0, Job { id, title: req.url.clone().into(), status: "Starting…".into(), active: true, ..Default::default() });
             });
-            shared.taken.lock().unwrap().insert(request_key(&req.url, &req));
-            ui.set_url("".into());
+            ui.set_jobs_started(ui.get_jobs_started() + 1); // (brings the new row into view)
             refresh_summary(&ui);
-            let weak = weak.clone();
-            let shared = shared.clone();
+            refresh_offer(&ui, &shared);
+            save_soon(&ui, &shared);
+            let (weak, shared) = (weak.clone(), shared.clone());
             std::thread::spawn(move || run_job(weak, shared, id, req));
+            true
         })
     };
 
@@ -1843,12 +2350,14 @@ fn main() -> Result<(), slint::PlatformError> {
         let pending = pending.clone();
         let start_job = start_job.clone();
         let set_mini = set_mini.clone();
-        Rc::new(move |text: String, nothing_found: &str| -> bool {
+        Rc::new(move |urls: Vec<String>| -> bool {
             let Some(ui) = weak.upgrade() else { return false };
-            let urls = extract_urls(&text);
             if urls.is_empty() {
-                flash_status(&ui, nothing_found, false);
+                flash_status(&ui, "No link found. Copy a video link, then press Download.", false);
                 return false;
+            }
+            if ui.get_dialog_visible() {
+                return false; // a question is open: that one first
             }
             let q = QUALITIES[selected_quality(&ui)];
             let request = |url: &str| Request {
@@ -1867,18 +2376,16 @@ fn main() -> Result<(), slint::PlatformError> {
             if urls.len() > 1 {
                 let (channels, videos): (Vec<&String>, Vec<&String>) =
                     urls.iter().partition(|u| url_is_youtube_channel(u));
+                let mut started = 0;
                 for url in &videos {
                     let mut req = request(url);
                     // A playlist link among them is downloaded whole, into its own folder.
                     req.playlist = url_is_playlist_only(url);
-                    start_job(req);
+                    started += start_job(req) as usize;
                 }
-                let mut status = format!("Started {} downloads.", videos.len());
+                let mut status = format!("Started {started} downloads.");
                 if !channels.is_empty() {
-                    status.push_str(&format!(
-                        " Left out {} channel link(s): download a channel on its own.",
-                        channels.len()
-                    ));
+                    status.push_str(&format!(" Left out {} channel(s): download those one at a time.", channels.len()));
                 }
                 flash_status(&ui, &status, channels.is_empty());
                 return true;
@@ -1886,8 +2393,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
             let url = urls[0].clone();
             let mut req = request(&url);
-            ui.set_status("".into());
-            ui.set_status_ok(true);
+            clear_status(&ui);
 
             // The question below doesn't fit in the mini window.
             if url_is_youtube_channel(&url) || url_has_playlist(&url) {
@@ -1927,6 +2433,19 @@ fn main() -> Result<(), slint::PlatformError> {
         })
     };
 
+    // A double-click, or Enter pressed twice, is meant once: the second one
+    // would find the box empty and take whatever link is on the clipboard.
+    let pressed_again = {
+        let last: Cell<Option<Instant>> = Cell::new(None);
+        Rc::new(move || {
+            let again = last.get().is_some_and(|t| t.elapsed() < Duration::from_millis(700));
+            if !again {
+                last.set(Some(Instant::now()));
+            }
+            again
+        })
+    };
+
     ui.on_download_label(|text, audio| download_label(&text, audio).into());
 
     // The window passes along what is on the clipboard so the Download button
@@ -1936,32 +2455,52 @@ fn main() -> Result<(), slint::PlatformError> {
         let shared = shared.clone();
         move |text| {
             if let Some(ui) = weak.upgrade() {
-                // A link already downloaded at the current quality isn't offered
-                // again just because it is still on the clipboard.
-                let probe = current_choice(&ui);
-                let taken = shared.taken.lock().unwrap();
-                let fresh: Vec<String> =
-                    extract_urls(&text).into_iter().filter(|u| !taken.contains(&request_key(u, &probe))).collect();
-                drop(taken);
-                let label = clipboard_label(&fresh, ui.get_grab_supported());
-                *shared.clip_urls.lock().unwrap() = fresh;
-                refresh_grab_light(&ui, &shared);
-                if ui.get_clipboard_label() != label.as_str() {
-                    ui.set_clipboard_label(label.into());
-                }
+                *shared.clip_links.lock().unwrap() = extract_urls(&text);
+                refresh_offer(&ui, &shared);
             }
         }
     });
+    // Whether anything was copied since the last time it was asked.
+    #[cfg(windows)]
+    ui.on_clipboard_moved({
+        let last: Cell<Option<u32>> = Cell::new(None);
+        move || {
+            let now = Some(win::clipboard_number());
+            last.replace(now) != now
+        }
+    });
+    #[cfg(not(windows))]
+    ui.on_clipboard_moved(|| true);
 
-    // The Download button: the window has just copied the clipboard into `url`.
+    // The Download button with something in the link box.
     ui.on_download({
         let weak = ui.as_weak();
         let queue_links = queue_links.clone();
+        let pressed_again = pressed_again.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return };
-            let text = ui.get_url().to_string();
-            ui.set_url("".into());
-            queue_links(text, "No link in the box or on the clipboard. Copy a video link, then press Download.");
+            if pressed_again() {
+                return;
+            }
+            if queue_links(extract_typed_urls(&ui.get_url())) {
+                ui.set_url("".into());
+            }
+        }
+    });
+    // The Download button with an empty box: the clipboard's links, as offered.
+    ui.on_download_copied({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        let queue_links = queue_links.clone();
+        move |text| {
+            let Some(ui) = weak.upgrade() else { return };
+            if pressed_again() {
+                return;
+            }
+            *shared.clip_links.lock().unwrap() = extract_urls(&text);
+            refresh_offer(&ui, &shared);
+            let new = shared.clip_urls.lock().unwrap().clone();
+            queue_links(new);
         }
     });
 
@@ -2007,6 +2546,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 ),
             };
             *pending.borrow_mut() = Some(Pending::PremiumUnavailable { id, req, block });
+            // It comes up by itself: Enter may still be meant for the link box.
+            ui.set_dialog_by_itself(true);
             ui.set_dialog_title("Premium quality isn't available".into());
             ui.set_dialog_text(text.into());
             ui.set_dialog_primary(primary.into());
@@ -2037,7 +2578,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     format!(
                         "{WHY}\n\nThe app can use the site login saved in a browser on this computer. \
                          Sign in is currently off. Turning it on keeps it on for later downloads; you \
-                         can switch it off again in settings."
+                         can switch it off again in settings. For YouTube, a helper (about 40 MB) is \
+                         downloaded the first time."
                     ),
                     "Turn on Sign in and retry",
                 )
@@ -2064,6 +2606,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 )
             };
             *pending.borrow_mut() = Some(Pending::SignIn { id, req });
+            // It comes up by itself: Enter may still be meant for the link box.
+            ui.set_dialog_by_itself(true);
             ui.set_dialog_title(title.into());
             ui.set_dialog_text(text.into());
             ui.set_dialog_primary(primary.into());
@@ -2073,15 +2617,48 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    // Answering a question that the app raised about a download: the old row goes
+    // and a new download takes its place, with the save folder as it is now.
+    let start_again = {
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        let start_job = start_job.clone();
+        Rc::new(move |id: i32, mut req: Request| {
+            let Some(ui) = weak.upgrade() else { return };
+            req.out_dir = ui.get_save_dir().to_string();
+            req.auto_sign_in = ui.get_browser_index() == 0;
+            req.browser = None;
+            if shared.is_active(&req) {
+                flash_status(&ui, "That one is already downloading.", true);
+                return;
+            }
+            shared.failed_requests.lock().unwrap().remove(&id);
+            // (what it left unfinished stays: the new try goes on from there)
+            shared.targets.lock().unwrap().remove(&id);
+            shared.files.lock().unwrap().remove(&id);
+            remove_row(&ui, id);
+            drop_thumbnail(&shared, id);
+            start_job(req);
+        })
+    };
+
     ui.on_dialog_result({
         let weak = ui.as_weak();
         let shared = shared.clone();
         let pending = pending.clone();
         let start_job = start_job.clone();
+        let start_again = start_again.clone();
+        let uninstalling = uninstalling.clone();
         move |choice| {
             let Some(ui) = weak.upgrade() else { return };
             ui.set_dialog_visible(false);
-            match pending.borrow_mut().take() {
+            ui.set_dialog_by_itself(false);
+            let sign_in_on = |ui: &AppWindow| {
+                ui.set_browser_index(0);
+                save_settings(ui);
+            };
+            let question = pending.borrow_mut().take();
+            match question {
                 Some(Pending::Download(mut req)) => {
                     match choice {
                         1 => req.playlist = true,
@@ -2091,35 +2668,20 @@ fn main() -> Result<(), slint::PlatformError> {
                     start_job(req);
                 }
                 Some(Pending::PremiumUnavailable { id, mut req, block }) if choice != 0 => {
-                    // Either way the stopped row goes and a new download starts.
-                    with_jobs(&ui, |jobs| {
-                        if let Some(row) = (0..jobs.row_count()).find(|&i| jobs.row_data(i).map(|j| j.id) == Some(id)) {
-                            jobs.remove(row);
-                        }
-                    });
                     if choice == 1 && block == PremiumBlock::SignInOff {
                         // Turn Sign in on and try for Premium again.
-                        ui.set_browser_index(0);
-                        save_settings(&ui);
-                        req.auto_sign_in = true;
+                        sign_in_on(&ui);
                     } else {
-                        // Best regular quality instead.
+                        // Best regular quality instead. That settles the video for
+                        // Premium too: don't offer it again.
+                        shared.taken.lock().unwrap().insert(request_key(&req.url, &req));
                         req.premium = false;
                     }
-                    start_job(req);
+                    start_again(id, req);
                 }
-                Some(Pending::SignIn { id, mut req }) if choice == 1 => {
-                    // Make sure automatic sign-in is on, drop the failed row, and try again.
-                    ui.set_browser_index(0);
-                    save_settings(&ui);
-                    with_jobs(&ui, |jobs| {
-                        if let Some(row) = (0..jobs.row_count()).find(|&i| jobs.row_data(i).map(|j| j.id) == Some(id)) {
-                            jobs.remove(row);
-                        }
-                    });
-                    req.auto_sign_in = true;
-                    req.browser = None;
-                    start_job(req);
+                Some(Pending::SignIn { id, req }) if choice == 1 => {
+                    sign_in_on(&ui);
+                    start_again(id, req);
                 }
                 Some(Pending::Failed(id)) if choice == 1 => ui.invoke_job_retry(id),
                 Some(Pending::Clear) if choice == 1 => {
@@ -2132,47 +2694,46 @@ fn main() -> Result<(), slint::PlatformError> {
                             }
                         }
                     });
-                    for id in gone {
-                        shared.files.lock().unwrap().remove(&id);
-                        shared.failed_requests.lock().unwrap().remove(&id);
-                        drop_thumbnail(&shared, id);
-                    }
-                    save_history(&ui, &shared);
+                    forget_jobs(&shared, gone);
+                    save_soon(&ui, &shared);
                     refresh_summary(&ui);
                 }
                 Some(Pending::Uninstall) if choice == 1 => {
-                    shared.cancelled.lock().unwrap().extend(shared.running.lock().unwrap().keys());
-                    for pid in shared.running.lock().unwrap().values() {
-                        kill_tree(*pid);
-                    }
-                    uninstall::run();
+                    // Done once the window is gone and everything has stopped.
+                    uninstalling.set(true);
                     let _ = slint::quit_event_loop();
                 }
                 Some(Pending::Remove(id)) if choice == 1 => {
                     let files = shared.files.lock().unwrap().remove(&id).unwrap_or_default();
                     let also_delete = ui.get_dialog_checked();
-                    let mut failed = 0;
+                    let (mut deleted, mut failed) = (0, 0);
                     for file in files.iter().filter(|f| also_delete && f.exists()) {
                         // Permanent: the file does not go to the recycle bin.
                         match std::fs::remove_file(file) {
-                            Ok(()) => append_log(&ui, &format!("Deleted: {}", file.display())),
+                            Ok(()) => {
+                                deleted += 1;
+                                log_line(&format!("Deleted: {}", file.display()));
+                            }
                             Err(e) => {
                                 failed += 1;
-                                append_log(&ui, &format!("Couldn't delete {}: {e}", file.display()));
+                                log_line(&format!("Couldn't delete {}: {e}", file.display()));
                             }
                         }
                     }
                     if failed > 0 {
-                        flash_status(&ui, &format!("{failed} file(s) couldn't be deleted — see the log."), false);
+                        flash_status(&ui, &format!("{failed} file(s) couldn't be deleted: the log says why."), false);
                     }
-                    with_jobs(&ui, |jobs| {
-                        if let Some(row) = (0..jobs.row_count()).find(|&i| jobs.row_data(i).map(|j| j.id) == Some(id)) {
-                            jobs.remove(row);
+                    if deleted > 0 {
+                        // Gone, so it may be wanted again.
+                        if let Some(key) = shared.keys.lock().unwrap().remove(&id) {
+                            shared.taken.lock().unwrap().remove(&key);
                         }
-                    });
-                    drop_thumbnail(&shared, id);
-                    save_history(&ui, &shared);
+                    }
+                    remove_row(&ui, id);
+                    forget_jobs(&shared, vec![id]);
+                    save_soon(&ui, &shared);
                     refresh_summary(&ui);
+                    refresh_offer(&ui, &shared);
                 }
                 _ => {}
             }
@@ -2190,22 +2751,21 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut ask_about: Option<String> = None;
             let mut removed = false;
             with_jobs(&ui, |jobs| {
-                let Some(row) = (0..jobs.row_count()).find(|&i| jobs.row_data(i).map(|j| j.id) == Some(id)) else { return };
-                let mut job = jobs.row_data(row).unwrap();
+                let Some((row, mut job)) = job_row(jobs, id) else { return };
                 if job.active {
                     shared.cancelled.lock().unwrap().insert(id);
-                    if let Some(pid) = shared.running.lock().unwrap().get(&id).copied() {
-                        kill_tree(pid);
-                    }
                     job.status = "Cancelling…".into();
                     jobs.set_row_data(row, job);
+                    let pid = shared.running.lock().unwrap().get(&id).copied();
+                    if let Some(pid) = pid {
+                        std::thread::spawn(move || kill_trees(&[pid]));
+                    }
                     return;
                 }
                 let files = shared.files.lock().unwrap().get(&id).cloned().unwrap_or_default();
                 let existing = files.iter().filter(|f| f.exists()).count();
                 if existing == 0 {
                     // Nothing on disk to decide about: just drop the entry.
-                    shared.files.lock().unwrap().remove(&id);
                     jobs.remove(row);
                     removed = true;
                 } else if existing == 1 {
@@ -2228,8 +2788,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_dialog_visible(true);
             }
             if removed {
-                drop_thumbnail(&shared, id);
-                save_history(&ui, &shared);
+                forget_jobs(&shared, vec![id]);
+                save_soon(&ui, &shared);
             }
             refresh_summary(&ui);
         }
@@ -2262,7 +2822,7 @@ fn main() -> Result<(), slint::PlatformError> {
         move |id| {
             let Some(ui) = weak.upgrade() else { return };
             let mut found: Option<Job> = None;
-            with_jobs(&ui, |jobs| found = jobs.iter().find(|j| j.id == id));
+            with_jobs(&ui, |jobs| found = job_row(jobs, id).map(|(_, j)| j));
             let Some(job) = found.filter(|j| j.failed) else { return };
             let can_retry = shared.failed_requests.lock().unwrap().contains_key(&id);
             *pending.borrow_mut() = Some(Pending::Failed(id));
@@ -2277,19 +2837,12 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
     ui.on_job_retry({
-        let weak = ui.as_weak();
         let shared = shared.clone();
-        let start_job = start_job.clone();
         move |id| {
-            let Some(ui) = weak.upgrade() else { return };
-            let Some(req) = shared.failed_requests.lock().unwrap().remove(&id) else { return };
-            with_jobs(&ui, |jobs| {
-                if let Some(row) = (0..jobs.row_count()).find(|&i| jobs.row_data(i).map(|j| j.id) == Some(id)) {
-                    jobs.remove(row);
-                }
-            });
-            drop_thumbnail(&shared, id);
-            start_job(req);
+            let req = shared.failed_requests.lock().unwrap().get(&id).cloned();
+            if let Some(req) = req {
+                start_again(id, req);
+            }
         }
     });
 
@@ -2312,9 +2865,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let job_file = job_file.clone();
         move |id| {
             if let Some(file) = job_file(id) {
-                if let Err(e) = open::that(&file) {
-                    log_line(&format!("Couldn't open {}: {e}", file.display()));
-                }
+                open_elsewhere(file);
             }
         }
     });
@@ -2398,7 +2949,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     if browser::surely_video(url) {
                         return true;
                     }
-                    if tools::ytdlp_path().is_none() {
+                    if !shared.setup_finished() {
                         return false; // still setting up: ask again next time round
                     }
                     let mut known = checked.lock().unwrap();
@@ -2413,9 +2964,9 @@ fn main() -> Result<(), slint::PlatformError> {
                         known.clear();
                     }
                     known.insert(url.clone(), None);
-                    let (checked, url) = (checked.clone(), url.clone());
+                    let (checked, shared, url) = (checked.clone(), shared.clone(), url.clone());
                     std::thread::spawn(move || {
-                        let answer = page_has_video(&url);
+                        let answer = page_has_video(&shared, &url);
                         checked.lock().unwrap().insert(url, Some(answer));
                     });
                     false
@@ -2432,44 +2983,107 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    let grabbing = Rc::new(Cell::new(false));
     ui.on_grab({
         let weak = ui.as_weak();
-        let shared = shared.clone();
+        let grabbing = grabbing.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return };
+            if grabbing.replace(true) {
+                return; // pressed twice: the first one is still looking
+            }
             ui.set_status("Looking for a browser tab…".into());
             ui.set_status_ok(true);
             let weak = weak.clone();
-            let shared = shared.clone();
             // Off the window's thread: reading another program's window can take a moment.
             std::thread::spawn(move || {
-                let found = browser::grab_url();
-                let _ = weak.upgrade_in_event_loop(move |ui| match found {
-                    Some(url) => {
-                        shared.watch_browser.store(true, Ordering::Relaxed);
-                        ui.set_status("".into());
-                        ui.set_url(url.into());
-                        ui.invoke_download();
+                let (url, problem) = match browser::grab_url() {
+                    Ok(url) => (url, ""),
+                    Err(browser::NoAddress::NotFound) => {
+                        (String::new(), "No open browser tab found. Open the video in your browser, then try again.")
                     }
-                    None => {
-                        flash_status(&ui, "Couldn't find an open browser tab. Open the video in your browser, then try again.", false);
-                    }
-                });
+                    Err(browser::NoAddress::NotAllowed) => (
+                        String::new(),
+                        "Not allowed yet: System Settings, Privacy & Security, Automation, then allow YT Downloader.",
+                    ),
+                };
+                let _ = weak.upgrade_in_event_loop(move |ui| ui.invoke_grabbed(url.into(), problem.into()));
             });
         }
     });
+    ui.on_grabbed({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        let queue_links = queue_links.clone();
+        move |url, problem| {
+            let Some(ui) = weak.upgrade() else { return };
+            // (a second press of a double-click may come just after the answer)
+            let grabbing = grabbing.clone();
+            slint::Timer::single_shot(Duration::from_millis(500), move || grabbing.set(false));
+            if problem.is_empty() {
+                shared.watch_browser.store(true, Ordering::Relaxed);
+                clear_status(&ui);
+                queue_links(extract_urls(&url));
+            } else {
+                flash_status(&ui, &problem, false);
+            }
+        }
+    });
 
+    // The folder window runs beside the app, which goes on working meanwhile.
+    let choosing = Rc::new(Cell::new(false));
     ui.on_browse({
         let weak = ui.as_weak();
+        let choosing = choosing.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return };
-            let mut dialog = rfd::FileDialog::new().set_title("Choose where to save downloads");
-            let current = PathBuf::from(ui.get_save_dir().as_str());
-            if current.is_dir() {
-                dialog = dialog.set_directory(current);
+            if choosing.replace(true) {
+                return;
             }
-            if let Some(dir) = dialog.pick_folder() {
-                set_save_dir(&ui, &dir.to_string_lossy());
+            let title = "Choose where to save downloads";
+            let current = Some(PathBuf::from(ui.get_save_dir().as_str())).filter(|p| p.is_dir());
+            // macOS shows it from the window's thread only, without blocking it.
+            #[cfg(target_os = "macos")]
+            {
+                let mut dialog = rfd::AsyncFileDialog::new().set_title(title);
+                if let Some(dir) = current {
+                    dialog = dialog.set_directory(dir);
+                }
+                let weak = weak.clone();
+                let _ = slint::spawn_local(async move {
+                    let picked = dialog.pick_folder().await;
+                    if let Some(ui) = weak.upgrade() {
+                        let dir = picked.map(|d| d.path().to_string_lossy().into_owned()).unwrap_or_default();
+                        ui.invoke_folder_chosen(dir.into());
+                    }
+                });
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut dialog = rfd::FileDialog::new().set_title(title);
+                if let Some(dir) = current {
+                    dialog = dialog.set_directory(dir);
+                }
+                // Tied to this window, so that it can't end up behind it.
+                #[cfg(windows)]
+                {
+                    let tied = ui.window().with_winit_window(|w| dialog.clone().set_parent(w));
+                    dialog = tied.unwrap_or(dialog);
+                }
+                let weak = weak.clone();
+                std::thread::spawn(move || {
+                    let picked = dialog.pick_folder().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+                    let _ = weak.upgrade_in_event_loop(move |ui| ui.invoke_folder_chosen(picked.into()));
+                });
+            }
+        }
+    });
+    ui.on_folder_chosen({
+        let weak = ui.as_weak();
+        move |dir| {
+            choosing.set(false);
+            if let Some(ui) = weak.upgrade().filter(|_| !dir.is_empty()) {
+                set_save_dir(&ui, &dir);
                 save_settings(&ui);
             }
         }
@@ -2481,18 +3095,18 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = weak.upgrade() else { return };
             let dir = ui.get_save_dir().to_string();
             let _ = std::fs::create_dir_all(&dir);
-            if let Err(e) = open::that(&dir) {
-                append_log(&ui, &format!("Couldn't open the folder: {e}"));
-            }
+            open_elsewhere(dir);
         }
     });
 
     ui.on_settings_changed({
         let weak = ui.as_weak();
+        let shared = shared.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
                 remember_selection(&ui);
                 save_settings(&ui);
+                refresh_offer(&ui, &shared); // (it depends on the quality)
             }
         }
     });
@@ -2500,10 +3114,12 @@ fn main() -> Result<(), slint::PlatformError> {
     // list, restoring the choice remembered for that mode.
     ui.on_qualities_mode_changed({
         let weak = ui.as_weak();
+        let shared = shared.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
                 refresh_quality_list(&ui);
                 save_settings(&ui);
+                refresh_offer(&ui, &shared);
             }
         }
     });
@@ -2543,23 +3159,24 @@ fn main() -> Result<(), slint::PlatformError> {
     // button; close still quits) and the menu bar on macOS (red close button;
     // Quit is in the icon's menu). Elsewhere, or if the icon couldn't be made,
     // minimize and close behave normally.
-    let has_tray = Rc::new(std::cell::Cell::new(false));
+    let has_tray = Rc::new(Cell::new(false));
     let hide_to_tray = {
         let weak = ui.as_weak();
         let shared = shared.clone();
+        let normal_size = normal_size.clone();
         // The notice that says where the window went is shown once, ever.
-        let told = Rc::new(std::cell::Cell::new(load_settings().tray_told.unwrap_or(false)));
+        let told = Cell::new(load_settings().tray_told.unwrap_or(false));
         Rc::new(move || {
             let Some(ui) = weak.upgrade() else { return };
+            save_window(&ui, &normal_size);
             shared.window_hidden.store(true, Ordering::Relaxed);
-            ui.window().with_winit_window(|w| w.set_visible(false));
             ui.set_window_hidden(true);
+            #[cfg(target_os = "macos")]
+            mac::hide();
+            #[cfg(not(target_os = "macos"))]
+            let _ = ui.window().hide();
             if !told.replace(true) {
-                let mut s = load_settings();
-                s.tray_told = Some(true);
-                if let Ok(json) = serde_json::to_string_pretty(&s) {
-                    let _ = std::fs::write(settings_path(), json);
-                }
+                write_settings(&Settings { tray_told: Some(true), ..load_settings() });
                 // A system notice, like the old Windows tray bubble, once the
                 // window is already out of the way.
                 if cfg!(target_os = "macos") {
@@ -2570,13 +3187,61 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         })
     };
+    // Brings the window back from the tray, the taskbar or behind others.
+    let show_window = {
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        Rc::new(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            shared.window_hidden.store(false, Ordering::Relaxed);
+            ui.set_window_hidden(false);
+            #[cfg(target_os = "macos")]
+            mac::show();
+            #[cfg(not(target_os = "macos"))]
+            let _ = ui.window().show();
+            ui.window().with_winit_window(|w| {
+                w.set_minimized(false);
+                w.focus_window();
+            });
+        })
+    };
+
+    // The app was started again while running: it is this copy that opens.
+    ui.on_opened_again({
+        let queue_links = queue_links.clone();
+        let show_window = show_window.clone();
+        move |link| {
+            show_window();
+            if !link.is_empty() {
+                queue_links(extract_urls(&link));
+            }
+        }
+    });
+    instance::listen({
+        let weak = ui.as_weak();
+        move |link| {
+            let _ = weak.upgrade_in_event_loop(move |ui| ui.invoke_opened_again(link.into()));
+        }
+    });
+
+    #[cfg(any(windows, target_os = "macos"))]
+    let tray: Rc<RefCell<Option<tray::Tray>>> = Rc::new(RefCell::new(None));
 
     ui.on_minimize({
         let weak = ui.as_weak();
         let has_tray = has_tray.clone();
         let hide_to_tray = hide_to_tray.clone();
+        #[cfg(any(windows, target_os = "macos"))]
+        let tray = tray.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return };
+            // Never hide without an icon to come back by.
+            #[cfg(any(windows, target_os = "macos"))]
+            if !tray.borrow().as_ref().is_some_and(|t| t.is_there()) {
+                *tray.borrow_mut() = None;
+                *tray.borrow_mut() = tray::Tray::new().filter(|t| t.is_there());
+                has_tray.set(tray.borrow().is_some());
+            }
             if has_tray.get() {
                 hide_to_tray();
             } else {
@@ -2602,7 +3267,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     #[cfg(any(windows, target_os = "macos"))]
     let _tray_timers = {
-        let slot: Rc<RefCell<Option<tray::Tray>>> = Rc::new(RefCell::new(None));
+        let slot = tray;
 
         // Create the icon once the event loop is running (macOS requires that).
         let create = slint::Timer::default();
@@ -2623,22 +3288,18 @@ fn main() -> Result<(), slint::PlatformError> {
 
         let poll = slint::Timer::default();
         poll.start(slint::TimerMode::Repeated, Duration::from_millis(150), {
-            let weak = ui.as_weak();
+            let show_window = show_window.clone();
+            #[cfg(target_os = "macos")]
             let shared = shared.clone();
             move || {
+                // macOS shows the app again by itself when its Dock icon is clicked.
+                #[cfg(target_os = "macos")]
+                if shared.window_hidden.load(Ordering::Relaxed) && !mac::is_hidden() {
+                    show_window();
+                }
                 let action = slot.borrow().as_ref().and_then(|t| t.poll());
                 match action {
-                    Some(tray::Action::Show) => {
-                        shared.window_hidden.store(false, Ordering::Relaxed);
-                        if let Some(ui) = weak.upgrade() {
-                            ui.set_window_hidden(false);
-                            ui.window().with_winit_window(|w| {
-                                w.set_visible(true);
-                                w.set_minimized(false);
-                                w.focus_window();
-                            });
-                        }
-                    }
+                    Some(tray::Action::Show) => show_window(),
                     Some(tray::Action::Quit) => {
                         let _ = slint::quit_event_loop();
                     }
@@ -2674,17 +3335,49 @@ fn main() -> Result<(), slint::PlatformError> {
     start_setup(ui.as_weak(), shared.clone());
 
     // A link passed on the command line starts downloading straight away.
-    if let Some(url) = std::env::args().nth(1).and_then(|a| extract_url(&a)) {
-        ui.set_url(url.into());
-        ui.invoke_download();
+    if !given_link.is_empty() {
+        queue_links(vec![given_link]);
     }
 
-    let result = ui.run();
-    save_window(&ui, *full_size.borrow());
+    // macOS ends the app without coming back here when Cmd+Q is pressed.
+    #[cfg(target_os = "macos")]
+    {
+        static AT_EXIT: std::sync::OnceLock<Arc<Shared>> = std::sync::OnceLock::new();
+        extern "C" fn stop_downloads() {
+            if let Some(running) = AT_EXIT.get().and_then(|s| s.running.try_lock().ok()) {
+                kill_trees(&running.values().copied().collect::<Vec<_>>());
+            }
+        }
+        let _ = AT_EXIT.set(shared.clone());
+        unsafe { libc::atexit(stop_downloads) };
+    }
 
-    // Don't leave downloads running after the window closes.
-    for pid in shared.running.lock().unwrap().values() {
-        kill_tree(*pid);
+    // (not `ui.run()`: that would end when the window is hidden in the tray)
+    ui.show()?;
+    let result = slint::run_event_loop_until_quit();
+
+    if uninstalling.get() {
+        store::stop_writing();
+    }
+    if !shared.window_hidden.load(Ordering::Relaxed) {
+        save_window(&ui, &normal_size);
+    }
+    save_history(&ui, &shared);
+    let _ = ui.hide();
+    // Don't leave downloads running after the window closes, nor start those
+    // that were waiting for a turn.
+    shared.quitting.store(true, Ordering::SeqCst);
+    let running: Vec<u32> = shared.running.lock().unwrap().values().copied().collect();
+    kill_trees(&running);
+    if uninstalling.get() {
+        // Nothing can be deleted while it is in use.
+        for _ in 0..30 {
+            if shared.running.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        uninstall::run();
     }
     result
 }
@@ -2753,6 +3446,54 @@ mod tests {
     }
 
     #[test]
+    fn a_link_may_be_typed_the_short_way() {
+        use super::extract_typed_urls;
+        assert_eq!(extract_typed_urls(" youtu.be/abc "), vec!["https://youtu.be/abc"]);
+        assert_eq!(extract_typed_urls("www.youtube.com/watch?v=abc"), vec!["https://www.youtube.com/watch?v=abc"]);
+        assert_eq!(extract_typed_urls("https://vimeo.com/1"), vec!["https://vimeo.com/1"]);
+        for not_a_link in ["hello", "notes.txt", "youtu.be/abc and more", "src/main.rs", ""] {
+            assert!(extract_typed_urls(not_a_link).is_empty(), "{not_a_link}");
+        }
+        assert!(extract_urls("youtu.be/abc").is_empty(), "not on the clipboard");
+    }
+
+    #[test]
+    fn resolution_is_a_preference_not_a_limit_on_height() {
+        use super::build_args;
+        let ffmpeg = std::path::PathBuf::from("/usr/bin/ffmpeg");
+        let args = build_args(&request("", ""), Some(&ffmpeg));
+        let after = |flag: &str| args[args.iter().position(|a| a == flag).unwrap() + 1].clone();
+        assert_eq!(after("-f"), "bestvideo*+bestaudio/best");
+        assert_eq!(after("-S"), "res:1080,vcodec:h264,acodec:aac");
+        assert!(args.iter().any(|a| a == "--no-warnings"));
+        let alone = build_args(&request("", ""), None);
+        assert_eq!(alone[alone.iter().position(|a| a == "-S").unwrap() + 1], "res:1080");
+        let mut signed_in = request("", "");
+        signed_in.browser = Some("firefox".into());
+        let args = build_args(&signed_in, Some(&ffmpeg));
+        assert!(args.windows(2).any(|w| w == ["--cookies-from-browser", "firefox"]));
+        assert!(!args.iter().any(|a| a == "--no-warnings"), "yt-dlp's warnings explain a failed login");
+    }
+
+    #[test]
+    fn only_unfinished_parts_are_cleared_up() {
+        use super::is_leftover;
+        for part in [".mp4.part", ".f137.mp4.part", ".f137.mp4", ".f251.webm", ".f140.m4a.part-Frag12", ".f140.m4a.part-Frag12.part", ".mp4.ytdl", ".temp.mp4", ".f303-drc.webm"] {
+            assert!(is_leftover(part), "{part}");
+        }
+        for finished in [".mp4", ".webm", ".m4a", " 1080p.mp4", " (2).mp4.part", ".srt", ".info.json", ""] {
+            assert!(!is_leftover(finished), "{finished}");
+        }
+    }
+
+    #[test]
+    fn knows_youtube() {
+        use super::is_youtube;
+        assert!(is_youtube("https://www.youtube.com/watch?v=a") && is_youtube("https://youtu.be/a") && is_youtube("https://music.youtube.com/x"));
+        assert!(!is_youtube("https://notyoutube.com/a") && !is_youtube("https://vimeo.com/youtube.com"));
+    }
+
+    #[test]
     fn default_quality_is_1080p_and_old_default_moves_once() {
         assert_eq!(QUALITIES[starting_quality(&Settings::default())].1, "1080");
         // Saved by an older version, still on the old 480p default: moved up.
@@ -2783,7 +3524,7 @@ mod tests {
 
     #[test]
     fn file_names_differ_by_quality() {
-        assert_eq!(quality_suffix(&request("", "")), "%(height& {}p|)s");
+        assert_eq!(quality_suffix(&request("", "")), "%(short_side,height& {}p|)s");
         assert_eq!(quality_suffix(&request("mp3", "320K")), " 320k");
         assert_eq!(quality_suffix(&request("mp3", "128K")), " 128k");
         assert_eq!(quality_suffix(&request("m4a", "")), "");

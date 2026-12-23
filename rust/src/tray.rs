@@ -64,6 +64,12 @@ impl Tray {
         })
     }
 
+    /// Whether the icon is really there. Windows accepts one only once its
+    /// taskbar is ready, and says nothing when it doesn't.
+    pub fn is_there(&self) -> bool {
+        !cfg!(windows) || self._icon.set_icon(app_icon().or_else(fallback_icon)).is_ok()
+    }
+
     /// The next thing the user asked for through the tray icon, if anything.
     pub fn poll(&self) -> Option<Action> {
         let mut action = None;

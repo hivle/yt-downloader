@@ -6,8 +6,19 @@ pub fn supported() -> bool {
     cfg!(any(windows, target_os = "macos"))
 }
 
+/// Why no address could be read.
+#[derive(Debug, PartialEq)]
+pub enum NoAddress {
+    /// No browser window is open, or none shows an address.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    NotFound,
+    /// macOS: the user hasn't allowed this app to ask the browser.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    NotAllowed,
+}
+
 /// The address shown in the topmost browser window, if one can be read.
-pub fn grab_url() -> Option<String> {
+pub fn grab_url() -> Result<String, NoAddress> {
     imp::grab().map(with_scheme)
 }
 
@@ -191,8 +202,8 @@ mod tests {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
-    pub fn grab() -> Option<String> {
-        None
+    pub fn grab() -> Result<String, super::NoAddress> {
+        Err(super::NoAddress::NotFound)
     }
     pub fn grab_front() -> Option<String> {
         None
@@ -205,6 +216,10 @@ mod imp {
 #[cfg(target_os = "macos")]
 mod imp {
     use std::process::Command;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    use super::NoAddress;
 
     /// (application name, AppleScript expression for the front tab's address)
     const BROWSERS: &[(&str, &str, &str)] = &[
@@ -217,37 +232,70 @@ mod imp {
         ("safari", "Safari", "URL of front document"),
     ];
 
-    fn ask(app: &str, expr: &str) -> Option<String> {
+    fn ask((_, app, expr): &(&str, &str, &str)) -> Result<String, NoAddress> {
         let script = format!(
             "if application \"{app}\" is running then\n tell application \"{app}\" to return {expr}\nend if"
         );
-        let out = Command::new("osascript").args(["-e", &script]).output().ok()?;
+        let out = Command::new("/usr/bin/osascript").args(["-e", &script]).output().map_err(|_| NoAddress::NotFound)?;
         let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (out.status.success() && text.starts_with("http")).then_some(text)
+        if out.status.success() && text.starts_with("http") {
+            return Ok(text);
+        }
+        let error = String::from_utf8_lossy(&out.stderr);
+        Err(if error.contains("-1743") || error.contains("Not authorized") { NoAddress::NotAllowed } else { NoAddress::NotFound })
     }
 
-    pub fn grab() -> Option<String> {
-        // Try the default browser first, then any other browser that is running.
-        let default = crate::tools::default_browser();
-        let mut order: Vec<&(&str, &str, &str)> = BROWSERS.iter().collect();
-        order.sort_by_key(|b| Some(b.0) != default);
-        order.into_iter().find_map(|(_, app, expr)| ask(app, expr))
+    /// The browser that answered last, as a position in BROWSERS.
+    static LAST: Mutex<Option<usize>> = Mutex::new(None);
+
+    /// Every question starts a program, so the browser that answered last is
+    /// asked first, then the default browser, then any other that is running.
+    pub fn grab() -> Result<String, NoAddress> {
+        static DEFAULT: OnceLock<Option<&'static str>> = OnceLock::new();
+        let default = *DEFAULT.get_or_init(crate::tools::default_browser);
+        let mut order: Vec<usize> = (0..BROWSERS.len()).collect();
+        order.sort_by_key(|&i| Some(BROWSERS[i].0) != default);
+        let mut problem = NoAddress::NotFound;
+        for i in order {
+            match ask(&BROWSERS[i]) {
+                Ok(url) => {
+                    *LAST.lock().unwrap() = Some(i);
+                    return Ok(url);
+                }
+                Err(NoAddress::NotAllowed) => problem = NoAddress::NotAllowed,
+                Err(_) => {}
+            }
+        }
+        *LAST.lock().unwrap() = None;
+        Err(problem)
     }
 
     /// macOS gives no cheap way to tell which window sits right behind this
-    /// one, so this is the same as `grab`.
+    /// one, so this always says "maybe".
     pub fn front_window() -> Option<String> {
         Some(String::new())
     }
+
+    /// For the light, asked every few seconds: only the browser that answered
+    /// last, with a look at all of them now and then.
     pub fn grab_front() -> Option<String> {
-        grab()
+        static FULL_SEARCH: Mutex<Option<Instant>> = Mutex::new(None);
+        let last = *LAST.lock().unwrap();
+        let recent = FULL_SEARCH.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(if last.is_some() { 60 } else { 20 }));
+        if recent {
+            return last.and_then(|i| ask(&BROWSERS[i]).ok());
+        }
+        *FULL_SEARCH.lock().unwrap() = Some(Instant::now());
+        grab().ok()
     }
 }
 
 #[cfg(windows)]
 mod imp {
+    use std::cell::RefCell;
     use std::collections::VecDeque;
-    use super::{covered_share, Bounds, MOST_COVERED};
+
+    use super::{covered_share, Bounds, NoAddress, MOST_COVERED};
     use uiautomation::patterns::UIValuePattern;
     use uiautomation::types::{ControlType, Handle};
     use uiautomation::{UIAutomation, UIElement, UITreeWalker};
@@ -300,15 +348,19 @@ mod imp {
         s.starts_with("http://") || s.starts_with("https://") || s.split('/').next().map(|h| h.contains('.')).unwrap_or(false)
     }
 
-    fn value_of(el: &UIElement) -> Option<String> {
-        let value = el.get_pattern::<UIValuePattern>().ok()?.get_value().ok()?;
-        (!value.trim().is_empty()).then_some(value)
+    /// What a text box holds; an error means it is gone or isn't one.
+    fn value_of(el: &UIElement) -> uiautomation::Result<String> {
+        el.get_pattern::<UIValuePattern>()?.get_value()
     }
 
-    /// Collects text boxes under `root`. With `skip_page` the web page itself is not
-    /// entered, which keeps this fast: a page can hold thousands of elements.
-    fn collect_edits(walker: &UITreeWalker, root: &UIElement, skip_page: bool, max_nodes: usize) -> Vec<UIElement> {
-        let mut edits = Vec::new();
+    /// The address bar under `root`, and the address in it. With `skip_page` the
+    /// web page itself is not entered, which keeps this fast: a page can hold
+    /// thousands of elements.
+    ///
+    /// Best is a text box whose name says it is the address bar, and the search
+    /// ends there; otherwise any text box that holds something like an address.
+    fn find_address(walker: &UITreeWalker, root: &UIElement, skip_page: bool, max_nodes: usize) -> Option<Found> {
+        let mut second_best: Option<Found> = None;
         let mut queue: VecDeque<(UIElement, u32)> = VecDeque::new();
         queue.push_back((root.clone(), 0));
         let mut visited = 0;
@@ -322,7 +374,15 @@ mod imp {
                 continue;
             }
             if kind == ControlType::Edit {
-                edits.push(el.clone());
+                if let Some(address) = value_of(&el).ok().filter(|v| looks_like_url(v)) {
+                    let name = el.get_name().unwrap_or_default().to_lowercase();
+                    let named = ADDRESS_WORDS.iter().any(|w| name.contains(w));
+                    let found = Found { bar: el.clone(), named, address };
+                    if named {
+                        return Some(found);
+                    }
+                    second_best.get_or_insert(found);
+                }
             }
             if depth >= 25 {
                 continue;
@@ -333,27 +393,37 @@ mod imp {
                 queue.push_back((c, depth + 1));
             }
         }
-        edits
+        second_best
     }
 
-    fn pick_address(edits: &[UIElement]) -> Option<String> {
-        // First a text box whose name says it is the address bar, then any text
-        // box whose content already looks like a web address.
-        for el in edits {
-            let name = el.get_name().unwrap_or_default().to_lowercase();
-            if ADDRESS_WORDS.iter().any(|w| name.contains(w)) {
-                if let Some(v) = value_of(el) {
-                    return Some(v);
-                }
+    struct Found {
+        bar: UIElement,
+        named: bool,
+        address: String,
+    }
+
+    struct Reader {
+        automation: UIAutomation,
+        walker: UITreeWalker,
+        /// The address bar read last, and the window it is in: asking it again
+        /// costs next to nothing, finding it takes a walk through the toolbar.
+        known: Option<(isize, UIElement)>,
+    }
+
+    thread_local! {
+        static READER: RefCell<Option<Reader>> = const { RefCell::new(None) };
+    }
+
+    /// Gives `use_it` this thread's connection to Windows' UI Automation.
+    fn with_reader<T>(use_it: impl FnOnce(&mut Reader) -> Option<T>) -> Option<T> {
+        READER.with_borrow_mut(|slot| {
+            if slot.is_none() {
+                let automation = UIAutomation::new().ok()?;
+                let walker = automation.get_control_view_walker().ok()?;
+                *slot = Some(Reader { automation, walker, known: None });
             }
-        }
-        edits.iter().filter_map(value_of).find(|v| looks_like_url(v))
-    }
-
-    fn address_of(automation: &UIAutomation, walker: &UITreeWalker, hwnd: isize) -> Option<String> {
-        let root = automation.element_from_handle(Handle::from(hwnd)).ok()?;
-        pick_address(&collect_edits(walker, &root, true, 3000))
-            .or_else(|| pick_address(&collect_edits(walker, &root, false, 8000)))
+            use_it(slot.as_mut()?)
+        })
     }
 
     /// A program's window that is on screen: with a title, not this app's own,
@@ -429,30 +499,48 @@ mod imp {
     /// The address in the address bar of the frontmost one. Never looks inside
     /// the page: a link in some text box there is not the page's own address.
     pub fn grab_front() -> Option<String> {
-        let automation = UIAutomation::new().ok()?;
-        let walker = automation.get_control_view_walker().ok()?;
-        seen_browsers().into_iter().find_map(|hwnd| {
-            let root = automation.element_from_handle(Handle::from(hwnd)).ok()?;
-            pick_address(&collect_edits(&walker, &root, true, 3000)).filter(|a| looks_like_url(a))
+        with_reader(|r| {
+            seen_browsers().into_iter().find_map(|hwnd| {
+                if let Some((_, bar)) = r.known.as_ref().filter(|k| k.0 == hwnd) {
+                    // Whatever it holds now is the answer: a new, empty tab has
+                    // no address, and that is no reason to search again.
+                    if let Ok(value) = value_of(bar) {
+                        return Some(value).filter(|v| looks_like_url(v));
+                    }
+                    r.known = None;
+                }
+                let root = r.automation.element_from_handle(Handle::from(hwnd)).ok()?;
+                let found = find_address(&r.walker, &root, true, 3000)?;
+                if found.named {
+                    r.known = Some((hwnd, found.bar));
+                }
+                Some(found.address)
+            })
         })
     }
 
-    pub fn grab() -> Option<String> {
-        let automation = UIAutomation::new().ok()?;
-        let walker = automation.get_control_view_walker().ok()?;
-
-        // Walk windows from the front of the screen to the back.
-        let mut hwnd = unsafe { GetTopWindow(0) };
-        while hwnd != 0 {
-            let visible = unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 };
-            if visible && BROWSER_CLASSES.contains(&class_name(hwnd).as_str()) {
-                let found = address_of(&automation, &walker, hwnd);
-                if found.is_some() {
-                    return found;
-                }
-            }
-            hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
+    /// The page the light goes by, if a browser can be seen; otherwise the
+    /// frontmost browser window there is, however well hidden.
+    pub fn grab() -> Result<String, NoAddress> {
+        if let Some(address) = grab_front() {
+            return Ok(address);
         }
-        None
+        with_reader(|r| {
+            let mut hwnd = unsafe { GetTopWindow(0) };
+            while hwnd != 0 {
+                if on_screen(hwnd) && BROWSER_CLASSES.contains(&class_name(hwnd).as_str()) {
+                    if let Ok(root) = r.automation.element_from_handle(Handle::from(hwnd)) {
+                        let found = find_address(&r.walker, &root, true, 3000)
+                            .or_else(|| find_address(&r.walker, &root, false, 8000));
+                        if let Some(found) = found {
+                            return Some(found.address);
+                        }
+                    }
+                }
+                hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
+            }
+            None
+        })
+        .ok_or(NoAddress::NotFound)
     }
 }

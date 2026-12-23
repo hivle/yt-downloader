@@ -34,8 +34,6 @@ fn write_if_changed(path: &Path, contents: &[u8]) {
     let _ = fs::write(path, contents);
 }
 
-/// Installs or refreshes the launcher entry and icon. Failures are ignored: the
-/// app works without them, just with a generic icon.
 /// Removes what `install_launcher` wrote.
 pub fn remove_launcher() {
     let Some(data) = dirs::data_dir() else { return };
@@ -43,6 +41,8 @@ pub fn remove_launcher() {
     let _ = std::fs::remove_file(data.join("applications").join(format!("{APP_ID}.desktop")));
 }
 
+/// Installs or refreshes the launcher entry and icon. Failures are ignored: the
+/// app works without them, just with a generic icon.
 pub fn install_launcher() {
     let Some(data) = dirs::data_dir() else { return };
     let Ok(exe) = std::env::current_exe() else { return };

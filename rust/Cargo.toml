@@ -6,7 +6,7 @@ description = "Cross-platform video downloader built on yt-dlp"
 
 [dependencies]
 slint = { version = "1.19", features = ["unstable-winit-030"] }
-ureq = { version = "2.12", default-features = false, features = ["tls", "native-certs", "gzip"] }
+ureq = { version = "2.12", default-features = false, features = ["tls", "native-certs", "gzip", "socks-proxy"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 tar = "0.4"
 xz2 = { version = "0.1", features = ["static"] }
@@ -14,7 +14,7 @@ flate2 = "1"
 regex = "1"
 dirs = "5"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
-open = "5"
+open = { version = "5", features = ["shellexecute-on-windows"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # "Download finished" notices while the window is hidden.
