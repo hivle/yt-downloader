@@ -495,6 +495,7 @@ export component AppWindow inherits Window {
     // The button's words for it ("Download from clipboard", "Playlist from
     // clipboard", ...); empty when the clipboard holds no link.
     in property <string> clipboard-label;
+    in property <bool> clipboard-sure;   // the copied link does lead to a video
     callback clipboard-checked(string);
     // The button's words for what is in the link box ("Download", "Download
     // playlist", "Download 3 links", ...); empty when the text holds no link.
@@ -752,10 +753,10 @@ export component AppWindow inherits Window {
                 clicked => { root.grab(); }
             }
             if !root.grab-supported: Btn {
-                text: "Download from clipboard";
+                text: root.clipboard-label != "" && !root.clipboard-sure ? "Try copied link" : "Download from clipboard";
                 icon: Icons.download;
-                primary: true;
-                lit: root.clipboard-label != "";
+                primary: root.clipboard-label == "" || root.clipboard-sure;
+                lit: root.clipboard-label != "" && root.clipboard-sure;
                 enabled: root.clipboard-label != "";
                 tip: root.clipboard-label != "" ? "" : "Copy a video link first";
                 height: 40px;
@@ -975,8 +976,9 @@ export component AppWindow inherits Window {
                             : root.box-label != "" ? root.box-label
                             : root.audio-mode ? "Download audio" : "Download";
                         icon: root.audio-mode ? Icons.note : Icons.download;
-                        primary: true;
-                        lit: root.from-clipboard;
+                        // Plain for a copied link that may be anything.
+                        primary: !root.from-clipboard || root.clipboard-sure;
+                        lit: root.from-clipboard && root.clipboard-sure;
                         enabled: root.can-download;
                         tip: root.can-download ? "" : "Copy a video link, or paste one above";
                         fill: true;

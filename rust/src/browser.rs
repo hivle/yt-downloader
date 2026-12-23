@@ -70,9 +70,20 @@ fn covered_share(window: Bounds, above: &[Bounds]) -> f32 {
     covered as f32 / (N * N) as f32
 }
 
+/// Whether an address is that of a video or sound file itself.
+fn is_media_file(url: &str) -> bool {
+    let l = url.to_lowercase();
+    let path = l.split_once("://").map(|p| p.1).unwrap_or(&l).split(['?', '#']).next().unwrap_or("");
+    path.contains('/')
+        && [".mp4", ".webm", ".mkv", ".mov", ".m3u8", ".mp3", ".m4a", ".flac"].iter().any(|e| path.ends_with(e))
+}
+
 /// Addresses that are a video for certain, so no further check is needed
-/// before lighting the Grab button.
+/// before a button lights up for them.
 pub fn surely_video(url: &str) -> bool {
+    if is_media_file(url) {
+        return true;
+    }
     let l = url.to_lowercase();
     let rest = l.split_once("://").map(|p| p.1).unwrap_or(&l);
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -136,8 +147,7 @@ pub fn is_grab_target(url: &str) -> bool {
     if path.is_empty() {
         return false;
     }
-    let file = path.split(['?', '#']).next().unwrap_or("");
-    if [".mp4", ".webm", ".mkv", ".mov", ".m3u8", ".mp3", ".m4a", ".flac"].iter().any(|e| file.ends_with(e)) {
+    if is_media_file(url) {
         return true;
     }
     VIDEO_PAGES.iter().any(|(site, marks)| {

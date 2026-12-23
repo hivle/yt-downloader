@@ -70,11 +70,19 @@ follows.
 
 The Download button is grey when there is nothing to download, and its words
 say what it is about to do: *Download*, *Download playlist*, *Download
-channel*, *Download 3 links*. To know whether a link has been copied, the app
-looks at the clipboard about once a second while the link bar is empty. It
-only checks for a link; nothing from the clipboard is saved or sent anywhere.
-Once a copied link has been downloaded, the button stops offering it, until you
-copy something else or pick another quality.
+channel*, *Download 3 links*.
+
+It lights up for a copied link only when there is a video behind it. A YouTube
+video or a link to a video file is clear from the address. For other sites the
+app asks yt-dlp, which can tell from the address whether it is a site with
+videos; if so, it looks whether that very page has one, which takes a few
+seconds. A link to any other site is never opened. The button then stays plain
+and reads **Try copied link**, because there may still be a video.
+
+To know whether a link has been copied, the app looks at the clipboard about once
+a second while the link bar is empty. Nothing from the clipboard is saved. Once a
+copied link has been downloaded, the button stops offering it, until you copy
+something else or pick another quality.
 
 Each download gets its own row with the video's picture and a progress bar. Two
 to four run at once and the rest wait their turn. The list is still there the
