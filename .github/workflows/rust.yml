@@ -196,6 +196,31 @@ jobs:
           Write-Host "Notices recorded under the app's own name: $n"
           if ($n -lt 1) { throw "No notice recorded under the app's own name" }
 
+      # A very long name in a deep folder: Windows allows 259 characters for a
+      # whole path, and the unfinished file has the longest one.
+      - name: Long path check (Windows)
+        if: matrix.name == 'windows'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $data = "$env:LOCALAPPDATA\YtDownloader"
+          $deep = Join-Path $env:RUNNER_TEMP ("deep folder " + ("x" * 50))
+          $long = "A long title " + ("abcdefghi " * 11) + "end"
+          Copy-Item (Get-ChildItem testsrv | Select-Object -First 1).FullName "testsrv\$long.mp4"
+          $srv = Start-Process python -ArgumentList "-m","http.server","8767","--bind","127.0.0.1" -WorkingDirectory testsrv -PassThru -WindowStyle Hidden
+          @{ save_dir = $deep } | ConvertTo-Json | Set-Content "$data\settings.json" -Encoding ascii
+          Start-Sleep 2
+          $p = Start-Process -FilePath rust\target\release\yt-downloader.exe -ArgumentList ("http://127.0.0.1:8767/" + [uri]::EscapeDataString($long) + ".mp4") -PassThru
+          foreach ($i in 1..40) { Start-Sleep 1; if (Get-ChildItem $deep -Filter "*.mp4" -ErrorAction SilentlyContinue) { break } }
+          Start-Sleep 2
+          Get-ChildItem $deep -Recurse -Force | ForEach-Object { Write-Host "$($_.FullName.Length) $($_.FullName)" }
+          Stop-Process -Id $p.Id -Force; Stop-Process -Id $srv.Id -Force
+          Get-Content "$data\log.txt" | Select-Object -Last 5
+          $ok = Get-ChildItem $deep -Filter "*.mp4" -ErrorAction SilentlyContinue
+          Remove-Item "$data\settings.json" -Force
+          if (-not $ok) { throw "a long name in a deep folder can't be downloaded" }
+          Write-Host "long path: fine"
+
       # A second copy hands its link to the first and ends; the first one comes
       # back from the tray for it. Then: closing, and uninstalling from a folder
       # with an awkward name.

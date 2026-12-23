@@ -888,17 +888,16 @@ fn drop_thumbnail(shared: &Shared, id: i32) {
 }
 
 /// Folder inside the save folder for downloads that aren't complete.
-const UNFINISHED: &str = ".ytd-unfinished";
+const UNFINISHED: &str = ".ytd";
 
 /// Where a download is put together: a folder of its own, from which yt-dlp
 /// moves each file to its place only when it is complete. So whatever lies in
 /// the save folder itself is finished, and whatever lies here may be deleted.
 /// The same request always gets the same folder, and goes on where it stopped.
 fn workshop(req: &Request) -> PathBuf {
-    // (FNV-1a: this has to give the same name in every version of the app)
     let name = format!("{}|{}", request_key(&req.url, req), req.playlist);
-    let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
-    Path::new(&req.out_dir).join(UNFINISHED).join(format!("{:012x}", hash >> 16))
+    // (short, as Windows allows only so many characters for a whole path)
+    Path::new(&req.out_dir).join(UNFINISHED).join(format!("{:08x}", short_hash(&name) >> 32))
 }
 
 /// Gets a download's folder ready.
@@ -1174,6 +1173,16 @@ const PREMIUM_SORT: &str = "res,fps,source";
 /// named; for all others the height is what is wanted already.
 const SHORT_SIDE: &str = r"video:%(aspect_ratio)s/%(width)s:^0\.\d+/(?P<short_side>\d+)$";
 
+/// Sets the field `plain_link` for links yt-dlp knows nothing about, a direct
+/// link to a file for instance. All it can call such a video by is the end of the
+/// link, and "index.mp4" is the end of many: those names get a mark of the link.
+const PLAIN_LINK: &str = r"video:%(extractor_key)s:^(?P<plain_link>Generic)$";
+
+/// A short name for a text, the same in every version of the app (FNV-1a).
+fn short_hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+}
+
 fn is_youtube(url: &str) -> bool {
     let l = url.to_lowercase();
     let host = l.split_once("://").map(|p| p.1).unwrap_or(&l).split(['/', '?', ':']).next().unwrap_or("");
@@ -1251,19 +1260,62 @@ fn premium_offered(shared: &Shared, id: i32, req: &Request, browser: &str) -> bo
     ok && String::from_utf8_lossy(&out).contains("Premium")
 }
 
+/// How files are named, inside the save folder. A playlist gets a folder, which
+/// must have a name whatever the site tells: without one the template would
+/// begin with a slash, and that means the root of the disk.
+fn name_template(playlist: bool, folder: &str, title: &str, suffix: &str, url: &str) -> String {
+    let mark = short_hash(&page_id(url)) >> 48;
+    let name = format!("%(title).{title} [%(id).40s%(plain_link& {mark:04x}|)s]{suffix}.%(ext)s");
+    if playlist {
+        format!("%(playlist_title,playlist_id|Playlist).{folder}/%(playlist_index)03d - {name}")
+    } else {
+        name
+    }
+}
+
+/// How long a playlist's folder and a title may be, for a save folder of this
+/// length: Windows allows 259 characters for a whole path unless told otherwise,
+/// and yt-dlp fails beyond that. Everywhere else a title may be long anyway.
+fn name_lengths(save_folder: usize, playlist: bool) -> (usize, usize) {
+    // "\\.ytd\0123abcd\", " [the id]", " 1080p premium", ".f137.mp4.part-Frag123.part"
+    const AROUND: usize = 15 + 28 + 14 + 27;
+    let room = 259usize.saturating_sub(save_folder + AROUND);
+    if !playlist {
+        return (0, room.clamp(30, 180));
+    }
+    let room = room.saturating_sub("\\001 - ".len());
+    let folder = (room * 2 / 5).clamp(10, 80);
+    (folder, room.saturating_sub(folder).clamp(20, 180))
+}
+
+/// A finished file whose name was already taken by another one stays where it was
+/// put together. Moves it out under a name of its own, and gives its new place.
+/// `reported` is where yt-dlp says it is.
+fn rescue(req: &Request, reported: &Path) -> PathBuf {
+    let inside = reported.strip_prefix(&req.out_dir).map(Path::to_path_buf);
+    let ours = workshop(req).join(inside.unwrap_or_else(|_| reported.file_name().unwrap_or_default().into()));
+    let Ok(size) = ours.metadata().map(|m| m.len()) else { return reported.into() };
+    if reported.metadata().is_ok_and(|m| m.len() == size) {
+        return reported.into(); // the same video, taken twice: one is enough
+    }
+    let stem = reported.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let ext = reported.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let free = (2..1000).map(|n| reported.with_file_name(format!("{stem} ({n}){ext}"))).find(|p| !p.exists());
+    match free {
+        Some(free) if std::fs::rename(&ours, &free).is_ok() => free,
+        _ => ours,
+    }
+}
+
 fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
     let suffix = quality_suffix(req);
-    // File names have a limit: in bytes on Linux, where a Chinese or Japanese
-    // character takes three of them, and in characters elsewhere.
-    let (title, folder) = if cfg!(target_os = "linux") {
-        ("%(title).180B", "%(playlist_title|).180B")
+    let template = if cfg!(target_os = "linux") {
+        // Names have a limit in bytes here, and a Chinese or Japanese character
+        // takes three of them.
+        name_template(req.playlist, "180B", "180B", &suffix, &req.url)
     } else {
-        ("%(title).180s", "%(playlist_title|).180s")
-    };
-    let template = if req.playlist {
-        format!("{folder}/%(playlist_index)03d - {title} [%(id)s]{suffix}.%(ext)s")
-    } else {
-        format!("{title} [%(id)s]{suffix}.%(ext)s")
+        let (folder, title) = name_lengths(req.out_dir.encode_utf16().count(), req.playlist);
+        name_template(req.playlist, &format!("{folder}s"), &format!("{title}s"), &suffix, &req.url)
     };
 
     let format = if req.audio == "m4a" {
@@ -1288,6 +1340,8 @@ fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
         "--encoding",
         "utf-8",
         "--no-restrict-filenames",
+        // A finished file is never replaced, whatever else has its name.
+        "--no-overwrites",
         "--windows-filenames",
         // Real title and playlist position before each file. --print implies
         // --quiet, so --progress keeps the progress lines coming.
@@ -1308,6 +1362,8 @@ fn build_args(req: &Request, ffmpeg: Option<&PathBuf>) -> Vec<String> {
         "before_dl:YTDL_FORMATS::%(format_id)s",
         "--parse-metadata",
         SHORT_SIDE,
+        "--parse-metadata",
+        PLAIN_LINK,
     ]
     .iter()
     .map(|s| s.to_string())
@@ -1844,11 +1900,12 @@ fn download(weak: &Weak<AppWindow>, shared: &Arc<Shared>, id: i32, req: &Request
                 fetch_thumbnail(weak, shared, id, url.trim());
             } else if let Some(path) = line.strip_prefix(FILE_PREFIX) {
                 // (told again for a file that was already there from an earlier try)
+                saved = true;
+                let path = rescue(req, Path::new(path));
                 let mut files = shared.files.lock().unwrap();
                 let files = files.entry(id).or_default();
-                saved = true;
-                if !path.is_empty() && !files.iter().any(|f| f.as_os_str() == path) {
-                    files.push(path.into());
+                if !path.as_os_str().is_empty() && !files.contains(&path) {
+                    files.push(path);
                     // (a playlist can take hours: don't lose what it has saved)
                     let shared = shared.clone();
                     let _ = weak.upgrade_in_event_loop(move |ui| save_soon(&ui, &shared));
@@ -3664,6 +3721,46 @@ mod tests {
     }
 
     #[test]
+    fn names_fit_where_they_go() {
+        use super::{name_lengths, name_template};
+        for save_folder in [3, 33, 60, 100, 130] {
+            for playlist in [false, true] {
+                let (folder, title) = name_lengths(save_folder, playlist);
+                assert!((20..=180).contains(&title));
+                // The longest name there is for a moment: a piece of an unfinished part.
+                let around = if playlist { folder + "\\001 - ".len() } else { 0 };
+                let name = around + title + " [dQw4w9WgXcQdQw4w9WgX 1a2b] 1080p premium.f137.mp4.part-Frag123.part".len();
+                let whole = save_folder + "\\.ytd\\0123abcd\\".len() + name;
+                assert!(whole <= 259, "{save_folder} {playlist}: {whole}");
+            }
+        }
+        let of = |url: &str| name_template(false, "", "50s", "", url);
+        assert_ne!(of("https://a.example/1/index.mp4"), of("https://a.example/2/index.mp4"));
+        assert!(name_lengths(33, false).1 >= 100, "YouTube's longest title fits an ordinary folder");
+        assert!(name_template(true, "20s", "50s", "", "https://a.example/1").starts_with("%(playlist_title,playlist_id|Playlist).20s/"));
+    }
+
+    #[test]
+    fn a_file_whose_name_is_taken_gets_another() {
+        let dir = std::env::temp_dir().join(format!("ytd-rescue-{}", std::process::id()));
+        let mut req = request("", "");
+        req.url = "https://a.example/index.mp4".into();
+        req.out_dir = dir.to_string_lossy().into_owned();
+        let own = super::workshop(&req);
+        std::fs::create_dir_all(own.join("list")).unwrap();
+        std::fs::create_dir_all(dir.join("list")).unwrap();
+        let taken = dir.join("list/index.mp4");
+        std::fs::write(&taken, "another video").unwrap();
+        assert_eq!(super::rescue(&req, &taken), taken, "nothing left behind: it was moved");
+        std::fs::write(own.join("list/index.mp4"), "mine").unwrap();
+        let moved = super::rescue(&req, &taken);
+        assert_eq!(moved, dir.join("list/index (2).mp4"));
+        assert_eq!(std::fs::read(&moved).unwrap(), b"mine");
+        assert_eq!(std::fs::read(&taken).unwrap(), b"another video");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn unfinished_downloads_have_a_place_of_their_own() {
         use super::{build_args, workshop, UNFINISHED};
         let mut req = request("", "");
@@ -3672,7 +3769,7 @@ mod tests {
         let own = workshop(&req);
         assert!(own.starts_with(std::path::Path::new("/videos").join(UNFINISHED)));
         // Known to every version of the app: what 40 leaves unfinished, 41 goes on with.
-        assert_eq!(own.file_name().unwrap().to_str().unwrap().len(), 12);
+        assert_eq!(own.file_name().unwrap().to_str().unwrap().len(), 8);
         let same = Request { url: "https://www.youtube.com/watch?v=abc&t=5s".into(), browser: Some("edge".into()), ..req.clone() };
         assert_eq!(workshop(&same), own, "another address, or a login, of the same download");
         for other in [
