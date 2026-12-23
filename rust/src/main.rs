@@ -392,13 +392,16 @@ enum Seen {
 }
 
 impl Seen {
-    /// What was found, unless it is time to look again: less and less often if
-    /// it keeps failing.
+    /// How long after a failed look the next one is worth it: soon at first, as
+    /// the computer may just have woken up, then less and less often.
+    fn wait(tries: u32) -> Duration {
+        Duration::from_secs(if tries == 0 { 20 } else { 90 << tries.min(7) })
+    }
+
+    /// What was found, unless it is time to look again.
     fn known(&self) -> Option<&Look> {
         match self {
-            Seen::Known { look, at, tries } if look.settled || at.elapsed() < Duration::from_secs(180 << (*tries).min(6)) => {
-                Some(look)
-            }
+            Seen::Known { look, at, tries } if look.settled || at.elapsed() < Seen::wait(*tries) => Some(look),
             _ => None,
         }
     }
@@ -930,15 +933,29 @@ fn look_aside(
     let (weak, shared) = (weak.clone(), shared.clone());
     std::thread::spawn(move || {
         let look = look(&shared);
-        {
+        let again = {
             let mut looks = shared.looks.lock().unwrap();
             let tries = if let Some(Seen::Pending { tries }) = looks.get(&name) { *tries } else { 0 };
+            let again = (!look.settled).then(|| Seen::wait(tries) + Duration::from_secs(1));
             looks.insert(name, Seen::Known { look, at: Instant::now(), tries });
-        }
+            again
+        };
         if with_ytdlp {
             shared.asking.store(false, Ordering::SeqCst);
         }
-        let _ = weak.upgrade_in_event_loop(move |ui| refresh_offer(&ui, &shared));
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            refresh_offer(&ui, &shared);
+            // The next look has to be asked for: on Windows nobody does while the
+            // clipboard stays as it is.
+            if let Some(wait) = again {
+                let weak = ui.as_weak();
+                slint::Timer::single_shot(wait, move || {
+                    if let Some(ui) = weak.upgrade() {
+                        refresh_offer(&ui, &shared);
+                    }
+                });
+            }
+        });
     });
 }
 
@@ -3955,7 +3972,7 @@ mod tests {
             ago(secs).map(|at| super::Seen::Known { look: super::Look { settled, ..Default::default() }, at, tries })
         };
         // (None: this computer hasn't been on for that long)
-        for (settled, secs, tries, known) in [(false, 100, 0, true), (false, 200, 0, false), (false, 300, 1, true), (true, 400, 0, true)] {
+        for (settled, secs, tries, known) in [(false, 10, 0, true), (false, 25, 0, false), (false, 170, 1, true), (false, 185, 1, false), (true, 400, 0, true)] {
             assert!(seen(settled, secs, tries).is_none_or(|s| s.known().is_some() == known), "{settled} {secs} {tries}");
         }
         assert!(super::error_may_pass("ERROR: [x] 1: Unable to download webpage: Failed to resolve 'x.com'"));
