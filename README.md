@@ -80,7 +80,8 @@ for the page in your browser.
   is one small request, without your login. A deleted video leaves the button grey.
 - **Other sites:** yt-dlp can tell from the address whether it is a site with
   videos. If so, the app looks whether that very page has one, which takes a few
-  seconds.
+  seconds. If the site wants a login first, the button lights up too, and the
+  app asks about signing in when you press it.
 - **Any other link** is never opened, and the button stays grey. To try such a
   link anyway, paste it into the box.
 

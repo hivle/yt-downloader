@@ -60,8 +60,9 @@ pub fn at_youtube(id: Option<&str>, url: &str) -> Look {
             Some(a) => Look { video: true, picture: picture(&a.thumbnail_url), title: a.title, detail: a.author_name, settled: true },
             None => Look { video: true, ..Look::default() },
         },
-        // No such video, or not any more.
-        Err(ureq::Error::Status(400 | 404, _)) => Look { settled: true, ..Look::default() },
+        // No such video, or not any more. Of lists it says so even for those that
+        // are there: a channel's, or one's own "Watch later".
+        Err(ureq::Error::Status(400 | 404, _)) => Look { video: id.is_none(), settled: true, ..Look::default() },
         // Private, or not to be shown on other pages, which says nothing about
         // downloading; or no connection.
         Err(_) => Look { video: true, ..Look::default() },
@@ -86,20 +87,37 @@ fn percent_decoded(text: &str) -> String {
 }
 
 /// How yt-dlp is asked to describe a page, and how its answer is read.
-pub const DESCRIBE: &str = "YTDL_LOOK::%(duration_string|)s::%(uploader|)s::%(thumbnail|)s::%(title|)s";
+pub const DESCRIBE: &str = "YTDL_LOOK::%(.{title,playlist_title,duration_string,uploader,thumbnail})j";
 
 pub fn from_ytdlp(answer: &str) -> Option<Look> {
-    let line = answer.lines().find_map(|l| l.strip_prefix("YTDL_LOOK::"))?;
-    let mut parts = line.splitn(4, "::");
-    let mut next = || parts.next().unwrap_or("").trim().to_string();
-    let (length, maker, thumbnail, title) = (next(), next(), next(), next());
+    #[derive(Deserialize)]
+    #[serde(default)]
+    #[derive(Default)]
+    struct Answer {
+        title: Option<String>,
+        playlist_title: Option<String>,
+        duration_string: Option<String>,
+        uploader: Option<String>,
+        thumbnail: Option<String>,
+    }
+    let a: Answer = serde_json::from_str(answer.lines().find_map(|l| l.strip_prefix("YTDL_LOOK::"))?).unwrap_or_default();
+    // Of a playlist or channel only the first video was looked at, but it is all
+    // of it that would be downloaded.
+    let list = a.playlist_title.filter(|t| !t.is_empty());
+    let detail = if list.is_some() { Some("Playlist".into()) } else { a.duration_string.or(a.uploader) };
     Some(Look {
         video: true,
-        title,
-        detail: if length.is_empty() { maker } else { length },
-        picture: Some(thumbnail).filter(|t| t.starts_with("http")).and_then(|t| picture(&t)),
+        title: list.or(a.title).unwrap_or_default(),
+        detail: detail.unwrap_or_default(),
+        picture: a.thumbnail.filter(|t| t.starts_with("http")).and_then(|t| picture(&t)),
         settled: true,
     })
+}
+
+/// A link as it is shown while its title isn't known.
+pub fn short_address(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |p| p.1);
+    rest.strip_prefix("www.").unwrap_or(rest).trim_end_matches('/').into()
 }
 
 #[cfg(test)]
@@ -115,9 +133,11 @@ mod tests {
 
     #[test]
     fn reads_what_ytdlp_says_of_a_page() {
-        let look = from_ytdlp("WARNING: x\nYTDL_LOOK::1:02::Someone::::A title :: with colons\n").unwrap();
-        assert_eq!((look.title.as_str(), look.detail.as_str(), look.video), ("A title :: with colons", "1:02", true));
-        assert_eq!(from_ytdlp("YTDL_LOOK::::Someone::NA::T").unwrap().detail, "Someone");
+        let look = from_ytdlp("WARNING: x\nYTDL_LOOK::{\"title\": \"A :: title\", \"duration_string\": \"1:02\", \"uploader\": \"B\"}\n").unwrap();
+        assert_eq!((look.title.as_str(), look.detail.as_str(), look.video), ("A :: title", "1:02", true));
+        let list = from_ytdlp("YTDL_LOOK::{\"title\": \"First song\", \"playlist_title\": \"My set\", \"uploader\": null}").unwrap();
+        assert_eq!((list.title.as_str(), list.detail.as_str()), ("My set", "Playlist"));
+        assert_eq!(short_address("https://www.a.example/b/"), "a.example/b");
         assert!(from_ytdlp("").is_none());
     }
 }

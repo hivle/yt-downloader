@@ -496,7 +496,13 @@ export component AppWindow inherits Window {
     // clipboard", ...); empty when the clipboard holds no link.
     in property <string> clipboard-label;
     in property <bool> clipboard-other;  // a link is copied, but none with a video
-    property <string> why-grey: root.clipboard-other
+    // (noted afterwards: the window's height itself depends on what is in it)
+    property <length> height-now: 500px;
+    changed height => { root.height-now = root.height; }
+    in property <bool> clipboard-checking;  // that isn't known yet
+    property <string> why-grey: root.clipboard-other && root.clipboard-checking
+        ? "Checking what you copied…"
+        : root.clipboard-other
         ? "No video found in what you copied. To try anyway, paste it above"
         : "Copy a video link, or paste one above";
     // What the lit button would download.
@@ -592,6 +598,7 @@ export component AppWindow inherits Window {
     }
     in property <string> mini-status: "Ready";
     in property <float> mini-progress;
+    in property <bool> mini-busy;     // something is downloading or waiting to
     in property <bool> mini-failed;   // everything has stopped and something failed
     callback toggle-mini();
 
@@ -781,7 +788,7 @@ export component AppWindow inherits Window {
                     // In this small strip a label would cover the button, so
                     // what the pointer rests on is explained here instead.
                     // With nothing going on: what the lit button would download.
-                    property <bool> preview: root.preview-shown && !(root.mini-progress > 0 && root.mini-progress < 1);
+                    property <bool> preview: root.preview-shown && !root.mini-busy && !root.mini-failed;
                     text: Tip.text != "" ? Tip.text : self.preview ? root.preview-title : root.mini-status;
                     color: Tip.text != "" ? Theme.muted : self.preview ? Theme.text : root.mini-failed ? Theme.err : Theme.muted;
                     font-size: 11px;
@@ -1015,7 +1022,9 @@ export component AppWindow inherits Window {
                 }
                 // What the lit button would download, sliding open underneath.
                 Rectangle {
-                    property <bool> shown: root.preview-shown && root.url == "";
+                    // Not where it would push the status line out of a low window.
+                    property <bool> shown: root.preview-shown && root.url == ""
+                        && root.height-now >= (root.show-settings ? 400px : 340px) + (root.update-text != "" ? 90px : 0px);
                     height: self.shown ? 52px : 0px;
                     clip: true;
                     animate height { duration: 160ms; easing: ease-out; }
