@@ -270,21 +270,28 @@ jobs:
         timeout-minutes: 5
         continue-on-error: true
         run: |
-          pkill -x yt-downloader; sleep 2
-          python3 .github/demo.py "$HOME/Library/Application Support/YtDownloader" | pbcopy
-          SLINT_SCALE_FACTOR=2 rust/target/release/yt-downloader > demo.log 2>&1 &
-          sleep 12
+          defaults write com.apple.dock autohide -bool true; killall Dock || true
           cat > window.swift <<'SWIFT'
           import CoreGraphics
+          let screen = CGDisplayBounds(CGMainDisplayID())
           let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String: Any]]
           for w in all where (w["kCGWindowOwnerName"] as? String ?? "").lowercased().contains("yt") {
               let box = w["kCGWindowBounds"] as! [String: Any]
-              if (box["Height"] as! Double) > 200 { print(w["kCGWindowNumber"]!); break }
+              if (box["Height"] as! Double) > 200 { print(w["kCGWindowNumber"]!, Int(screen.width), "x", Int(screen.height)); break }
           }
           SWIFT
-          id=$(swift window.swift); echo "window $id"
-          screencapture -x -o -l"$id" demo.png && mv demo.png out/macos.png
-          sips -g pixelWidth -g pixelHeight out/macos.png
+          # As large as the screen allows: a window that doesn't fit is made lower.
+          for scale in 2 1.6 1.5 1.4 1.2 1; do
+            pkill -x yt-downloader || true; sleep 2
+            python3 .github/demo.py "$HOME/Library/Application Support/YtDownloader" | pbcopy
+            SLINT_SCALE_FACTOR=$scale rust/target/release/yt-downloader > demo.log 2>&1 &
+            sleep 11
+            read -r id screen <<< "$(swift window.swift)"
+            screencapture -x -o -l"$id" demo.png
+            w=$(sips -g pixelWidth demo.png | awk '/pixelWidth/{print $2}'); h=$(sips -g pixelHeight demo.png | awk '/pixelHeight/{print $2}')
+            echo "scale $scale on $screen: picture $w x $h"
+            if [ "$h" -gt "$w" ]; then mv demo.png out/macos.png; break; fi
+          done
           pkill -x yt-downloader
 
       - name: Picture for the README (Linux)
