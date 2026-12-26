@@ -42,7 +42,7 @@ jobs:
         if: matrix.name == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfontconfig1-dev libxkbcommon-x11-0 xvfb imagemagick fonts-noto-cjk
+          sudo apt-get install -y libfontconfig1-dev libxkbcommon-x11-0 xvfb xclip xdotool imagemagick fonts-noto-cjk
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -220,6 +220,86 @@ jobs:
           Remove-Item "$data\settings.json" -Force
           if (-not $ok) { throw "a long name in a deep folder can't be downloaded" }
           Write-Host "long path: fine"
+
+      # ---- The pictures for the README: a tidy list and a copied link ----
+      # Taken at double size where the screen allows it. If one fails, the
+      # picture of the test run stays.
+      - name: Picture for the README (Windows)
+        if: matrix.name == 'windows'
+        timeout-minutes: 5
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Shot {
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+            [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
+            [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT r, int size);
+          }
+          "@
+          [Shot]::SetProcessDPIAware() | Out-Null
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { Write-Host "screen stays as it is: $_" }
+          Start-Sleep 3
+          $high = [Shot]::GetSystemMetrics(1); Write-Host "screen height $high"
+          $env:SLINT_SCALE_FACTOR = if ($high -ge 1040) { "2" } else { "1.5" }
+          $data = "$env:LOCALAPPDATA\YtDownloader"
+          Set-Clipboard (python .github\demo.py $data)
+          $p = Start-Process -FilePath rust\target\release\yt-downloader.exe -PassThru
+          Start-Sleep 12
+          $p.Refresh(); $h = $p.MainWindowHandle
+          [Shot]::SetForegroundWindow($h) | Out-Null; [Shot]::SetCursorPos(1, 1) | Out-Null
+          Start-Sleep 2
+          $r = New-Object Shot+RECT
+          [Shot]::DwmGetWindowAttribute($h, 9, [ref]$r, 16) | Out-Null
+          $bmp = New-Object System.Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T)
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
+          Write-Host "picture $($bmp.Width) x $($bmp.Height)"
+          $bmp.Save("$PWD\out\windows.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          Stop-Process -Id $p.Id -Force
+          Remove-Item "$data\settings.json","$data\history.json","$data\demo-*","$data\thumbs" -Recurse -Force
+
+      - name: Picture for the README (macOS)
+        if: matrix.name == 'macos'
+        timeout-minutes: 5
+        continue-on-error: true
+        run: |
+          pkill -x yt-downloader; sleep 2
+          python3 .github/demo.py "$HOME/Library/Application Support/YtDownloader" | pbcopy
+          SLINT_SCALE_FACTOR=2 rust/target/release/yt-downloader > demo.log 2>&1 &
+          sleep 12
+          cat > window.swift <<'SWIFT'
+          import CoreGraphics
+          let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String: Any]]
+          for w in all where (w["kCGWindowOwnerName"] as? String ?? "").lowercased().contains("yt") {
+              let box = w["kCGWindowBounds"] as! [String: Any]
+              if (box["Height"] as! Double) > 200 { print(w["kCGWindowNumber"]!); break }
+          }
+          SWIFT
+          id=$(swift window.swift); echo "window $id"
+          screencapture -x -o -l"$id" demo.png && mv demo.png out/macos.png
+          sips -g pixelWidth -g pixelHeight out/macos.png
+          pkill -x yt-downloader
+
+      - name: Picture for the README (Linux)
+        if: matrix.name == 'linux'
+        timeout-minutes: 5
+        continue-on-error: true
+        run: |
+          pkill -x yt-downloader || true
+          export SLINT_BACKEND=winit-software SLINT_SCALE_FACTOR=2
+          xvfb-run -a -s "-screen 0 1200x1100x24" bash -c '
+            python3 .github/demo.py ~/.local/share/YtDownloader | xclip -selection clipboard
+            rust/target/release/yt-downloader > demo.log 2>&1 &
+            sleep 12
+            import -window "$(xdotool search --name "YT Downloader" | head -1)" demo.png && mv demo.png out/linux.png
+          '
 
       # A second copy hands its link to the first and ends; the first one comes
       # back from the tray for it. Then: closing, and uninstalling from a folder
